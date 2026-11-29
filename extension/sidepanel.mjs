@@ -17,7 +17,9 @@ import {
 import {
   PRICING_TTL_MS, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
 } from './pricing.mjs';
-import { buildTelemetryReport } from './telemetry.mjs';
+import {
+  DEFAULT_TELEMETRY_PINS, buildPinnedPreviewItems, buildPrePromptTelemetry, buildTelemetryReport,
+} from './telemetry.mjs';
 
 const byId = (id) => document.getElementById(id);
 const tabId = Number(new URLSearchParams(location.search).get('tab'));
@@ -95,8 +97,12 @@ let llmModelDebounce = null;
 let llmPricingSeq = 0;
 let llmPricingInfo = null;
 let telemetryDrawerOpen = false;
-let telemetryPins = new Set();
-let lastTelemetry = { model: '', items: [] };
+let telemetryPins = new Set(DEFAULT_TELEMETRY_PINS);
+let telemetryCache = {};
+let telemetryTesting = false;
+let telemetryTestError = '';
+let activePricingCache = { key: '', entry: null };
+let lastTelemetry = { model: '', items: [], live: false, tested: false };
 let newCommentsCount = 0;
 let countPollTimer = null;
 let countCheckInFlight = false;
@@ -165,6 +171,8 @@ async function loadLlmConfig() {
     return;
   }
   applyAssistantName();
+  if (!lastTelemetry?.live) syncPrePromptTelemetry();
+  renderTelemetry();
   if (dialog.open && settingsTab === 'llm' && !llmDirty) {
     llmEditingId = activeLlm()?.id || null;
     renderLlmSettings();
@@ -1256,10 +1264,43 @@ function connectModel() {
 }
 
 // ------------------------------------------------------------------ telemetry drawer & pinned strip
+function telemetryKeyOf(profile) {
+  if (!profile) return '';
+  try { return modelApprovalKey(profile); } catch { return ''; }
+}
+
+function activePricingEntryFor(profile) {
+  const key = telemetryKeyOf(profile);
+  return key && activePricingCache.key === key ? activePricingCache.entry : null;
+}
+
+function setActivePricingEntry(profile, entry) {
+  const key = telemetryKeyOf(profile);
+  if (key && entry) activePricingCache = { key, entry };
+}
+
+function syncPrePromptTelemetry() {
+  if (lastTelemetry?.live) return;
+  const profile = activeLlm();
+  if (!profile) {
+    lastTelemetry = { model: '', items: [], live: false, tested: false };
+    return;
+  }
+  const key = telemetryKeyOf(profile);
+  const cachedProbe = key ? telemetryCache[key] || null : null;
+  lastTelemetry = buildPrePromptTelemetry({
+    profile,
+    contextWindow: effectiveContextWindow(profile, settings.contextWindow),
+    pricingEntry: activePricingEntryFor(profile),
+    cachedProbe,
+    allowWebSearch: profile.allowWebSearch === true,
+  });
+}
+
 async function loadTelemetryPins() {
   try {
     const pins = await worker('telemetry-pins', { action: 'get' });
-    telemetryPins = new Set(Array.isArray(pins) ? pins : []);
+    telemetryPins = new Set(Array.isArray(pins) ? pins : DEFAULT_TELEMETRY_PINS);
     renderTelemetry();
   } catch {}
 }
@@ -1268,6 +1309,28 @@ async function saveTelemetryPins() {
   try {
     await worker('telemetry-pins', { action: 'set', pins: [...telemetryPins] });
   } catch {}
+}
+
+async function loadTelemetryCache() {
+  try {
+    const cached = await worker('telemetry-cache', { action: 'get' });
+    telemetryCache = cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {};
+    syncPrePromptTelemetry();
+    renderTelemetry();
+  } catch {}
+}
+
+async function saveTelemetryProbe(profile, probe) {
+  const key = telemetryKeyOf(profile);
+  if (!key || !probe || typeof probe !== 'object') return;
+  telemetryCache = { ...telemetryCache, [key]: probe };
+  try {
+    await worker('telemetry-cache', { action: 'set', key, probe });
+  } catch {}
+  if (telemetryKeyOf(activeLlm()) === key && !lastTelemetry?.live) {
+    syncPrePromptTelemetry();
+    renderTelemetry();
+  }
 }
 
 async function loadApprovedModels() {
@@ -1279,8 +1342,44 @@ async function loadApprovedModels() {
 }
 
 function clearTelemetry() {
-  lastTelemetry = { model: activeLlm()?.model || '', items: [] };
+  telemetryTestError = '';
+  lastTelemetry = { model: activeLlm()?.model || '', items: [], live: false, tested: false };
+  syncPrePromptTelemetry();
   renderTelemetry();
+}
+
+async function testActiveModelTelemetry() {
+  const profile = activeLlm();
+  if (!profile || telemetryTesting) return;
+  if (!await hasHostAccess(profile.endpoint)) {
+    telemetryTestError = 'Allow network access for ' + providerOrigin(profile) + ' in Settings → LLM.';
+    renderTelemetry();
+    return;
+  }
+  telemetryTesting = true;
+  telemetryTestError = '';
+  renderTelemetry();
+  try {
+    const result = await worker('llm-test', { profileId: profile.id });
+    if (!providerSpec(profile.provider).local) {
+      try {
+        const pr = await worker('pricing-lookup', {
+          provider: profile.provider,
+          model: profile.model,
+          force: false,
+          maxAgeMs: PRICING_TTL_MS,
+        });
+        if (pr?.entry) setActivePricingEntry(profile, pr.entry);
+      } catch {}
+    }
+    if (result?.telemetryProbe) await saveTelemetryProbe(profile, result.telemetryProbe);
+    if (activeLlm()?.id === profile.id && !lastTelemetry?.live) syncPrePromptTelemetry();
+  } catch (error) {
+    telemetryTestError = error.message || 'Connection test failed.';
+  } finally {
+    telemetryTesting = false;
+    renderTelemetry();
+  }
 }
 
 function makeExternalIcon() {
@@ -1322,15 +1421,69 @@ function renderTelemetry() {
     permBadge.className = 'tool-perm-pill';
   }
 
-  // Telemetry drawer dynamic rows (collected strictly from actual model response)
+  // Telemetry drawer dynamic rows (live from response, or cached placeholders from Test)
   const list = byId('telemetry-list');
   list.replaceChildren();
   if (!items.length) {
     const empty = document.createElement('div');
     empty.className = 'telemetry-empty';
-    empty.textContent = 'Send a question to inspect metrics reported by this model.';
+    const msg = document.createElement('div');
+    msg.textContent = 'Live telemetry isn’t available.';
+    empty.append(msg);
+    if (profile) {
+      const row = document.createElement('div');
+      row.className = 'telemetry-empty-actions';
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'pill';
+      testBtn.textContent = telemetryTesting ? 'Testing…' : 'Test';
+      testBtn.disabled = telemetryTesting;
+      testBtn.addEventListener('click', testActiveModelTelemetry);
+      row.append(testBtn);
+      empty.append(row);
+      if (!spec?.local) {
+        const note = document.createElement('div');
+        note.className = 'telemetry-test-note';
+        note.textContent = 'Sends a short sample prompt; may incur minimal API cost.';
+        empty.append(note);
+      }
+      if (telemetryTestError) {
+        const err = document.createElement('div');
+        err.className = 'telemetry-test-error';
+        err.textContent = telemetryTestError;
+        empty.append(err);
+      }
+    } else {
+      const note = document.createElement('div');
+      note.className = 'telemetry-test-note';
+      note.textContent = 'Configure an LLM in Settings → LLM.';
+      empty.append(note);
+    }
     list.append(empty);
   } else {
+    if (!lastTelemetry?.live) {
+      const banner = document.createElement('div');
+      banner.className = 'telemetry-probe-banner';
+      const note = document.createElement('span');
+      note.textContent = 'Live telemetry isn’t available · Test placeholders';
+      const retestBtn = document.createElement('button');
+      retestBtn.type = 'button';
+      retestBtn.className = 'link-btn';
+      retestBtn.textContent = telemetryTesting ? 'Testing…' : 'Test';
+      retestBtn.disabled = telemetryTesting;
+      retestBtn.title = spec?.local
+        ? 'Re-run Test for this model'
+        : 'Re-run Test (sends a short sample prompt; may incur minimal API cost)';
+      retestBtn.addEventListener('click', testActiveModelTelemetry);
+      banner.append(note, retestBtn);
+      list.append(banner);
+      if (telemetryTestError) {
+        const err = document.createElement('div');
+        err.className = 'telemetry-probe-error';
+        err.textContent = telemetryTestError;
+        list.append(err);
+      }
+    }
     for (const item of items) {
       const isPinned = telemetryPins.has(item.key);
       const wrap = document.createElement('div');
@@ -1409,8 +1562,13 @@ function renderTelemetry() {
     }
   }
 
-  // Pinned Telemetry Strip (visible ONLY when >= 1 pinned item exists in current response)
-  const visiblePinned = items.filter((item) => telemetryPins.has(item.key));
+  // Pinned Telemetry Strip (always shown when >= 1 item is pinned and an LLM is active)
+  const visiblePinned = buildPinnedPreviewItems({
+    pins: telemetryPins,
+    report: lastTelemetry,
+    profile,
+    contextWindow: profile ? effectiveContextWindow(profile, settings.contextWindow) : 0,
+  });
   const strip = byId('telemetry-strip');
   const grid = byId('telemetry-pinned-grid');
   const sourcesBox = byId('telemetry-pinned-sources');
@@ -1469,13 +1627,9 @@ function renderTelemetry() {
     }
   }
 
-  // Telemetry trigger button state
+  // Telemetry trigger button state (kept as a basic button without pin highlight or count badge)
   telemetryToggleBtn.hidden = mode !== 'ai';
   telemetryToggleBtn.setAttribute('aria-expanded', String(telemetryDrawerOpen));
-  telemetryToggleBtn.classList.toggle('has-pins', visiblePinned.length > 0);
-  const pinCount = byId('telemetry-pin-count');
-  pinCount.hidden = visiblePinned.length === 0;
-  pinCount.textContent = String(visiblePinned.length);
   telemetryDrawer.hidden = !telemetryDrawerOpen || mode !== 'ai';
   byId('unpin-telemetry').disabled = telemetryPins.size === 0;
 }
@@ -1490,6 +1644,23 @@ function updateTelemetryFromResponse({ profile, response, contextWindow, residen
     allowWebSearch: profile?.allowWebSearch === true,
   });
   renderTelemetry();
+  if (profile && response) {
+    const probe = profile.provider === 'ollama'
+      ? { kind: 'ollama', testedAt: Date.now() }
+      : {
+        kind: 'chat',
+        testedAt: Date.now(),
+        sampleResponse: {
+          model: response.model || profile.model || '',
+          finish: response.finish || '',
+          serviceTier: response.serviceTier || '',
+          usage: response.usage || null,
+          rawUsage: response.rawUsage || null,
+          rawTimings: response.rawTimings || null,
+        },
+      };
+    saveTelemetryProbe(profile, probe);
+  }
 }
 
 function confirmAction(text, label, signal) {
@@ -1631,6 +1802,7 @@ async function ask(question) {
           maxAgeMs: PRICING_TTL_MS,
         });
         pricingEntry = res?.entry || null;
+        if (pricingEntry) setActivePricingEntry(profile, pricingEntry);
       } catch {}
     }
     signal.throwIfAborted();
@@ -2630,7 +2802,17 @@ async function testConnection() {
       : 'Ollama is reachable and lists the selected model.');
     setLlmStatus('Connected to ' + providerSpec(values.provider).label + '.');
     await refreshModelCapabilities({ queryApi: true });
-    if (!providerSpec(values.provider).local) await refreshPricingForForm({ force: true });
+    const testedProfile = draftProfileForTest({
+      ...values,
+      model: byId('llm-model').value.trim() || values.model,
+    });
+    if (!providerSpec(values.provider).local) {
+      const freshPricing = await refreshPricingForForm({ force: true });
+      if (freshPricing?.entry) setActivePricingEntry(testedProfile, freshPricing.entry);
+    }
+    if (result.telemetryProbe) {
+      await saveTelemetryProbe(testedProfile, result.telemetryProbe);
+    }
   } catch (error) {
     setLlmStatus(error.message, true);
     if (/host access/i.test(error.message)) showGrant(providerOrigin({ endpoint: values.endpoint }));
@@ -2700,8 +2882,10 @@ async function saveLlm() {
   try {
     setLlmStatus('Saving…');
     // Force pricing refresh when connecting a new model (also refreshes maxOutputTokens!).
+    let freshPricingEntry = null;
     if (!spec.local && isNewModelConnection) {
       const fresh = await refreshPricingForForm({ force: true });
+      freshPricingEntry = fresh?.entry || null;
       if (fresh?.entry?.maxOutputTokens) {
         values.maxOutputTokens = Math.max(values.maxOutputTokens || 0, fresh.entry.maxOutputTokens);
       }
@@ -2738,7 +2922,10 @@ async function saveLlm() {
     applyAssistantName();
     fillLlmSelect();
     const profile = llm.profiles.find((row) => row.id === result.profileId);
-    if (profile) fillLlmForm(profile);
+    if (profile) {
+      fillLlmForm(profile);
+      if (freshPricingEntry) setActivePricingEntry(profile, freshPricingEntry);
+    }
     clearTelemetry();
     if (activeLlm()?.provider !== 'ollama' && leaseRequested && !job) release();
     if (!profile) {
@@ -3251,6 +3438,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
     telemetryPins = new Set(Array.isArray(changes.telemetryPins.newValue) ? changes.telemetryPins.newValue : []);
     renderTelemetry();
   }
+  if (changes.telemetryCache?.newValue) {
+    const nextCache = changes.telemetryCache.newValue;
+    telemetryCache = nextCache && typeof nextCache === 'object' && !Array.isArray(nextCache) ? nextCache : {};
+    syncPrePromptTelemetry();
+    renderTelemetry();
+  }
   if (changes.approvedLlmDestinations?.newValue) {
     approvedModels.clear();
     if (Array.isArray(changes.approvedLlmDestinations.newValue)) {
@@ -3286,6 +3479,7 @@ if (tabId > 0) {
   }).catch((error) => notice(error.message));
   loadSearchPresets();
   loadTelemetryPins();
+  loadTelemetryCache();
   loadApprovedModels();
   loadLlmConfig();
 } else {

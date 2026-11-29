@@ -8,6 +8,7 @@ import {
   getLlmConfig, getLlmModelInfo, listLlmModels, revealLlmKey, saveLlmProfile, testLlmConnection,
 } from './llm-worker.mjs';
 import { lookupPricingInWorker, PRICING_TTL_MS } from './pricing.mjs';
+import { DEFAULT_TELEMETRY_PINS } from './telemetry.mjs';
 
 const { settingsDefaults, sourceKey, isMediaSource } = YTCT;
 const hour = 3600000;
@@ -139,12 +140,28 @@ function normalizeSearchPreset(raw, index = 0) {
 
 async function telemetryPinsAction(message) {
   const stored = (await chrome.storage.local.get('telemetryPins')).telemetryPins;
-  let pins = Array.isArray(stored) ? stored.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80).slice(0, 60) : [];
+  let pins = stored === undefined
+    ? [...DEFAULT_TELEMETRY_PINS]
+    : (Array.isArray(stored) ? stored.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80).slice(0, 60) : []);
   if (message.action === 'set' && Array.isArray(message.pins)) {
     pins = [...new Set(message.pins.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80))].slice(0, 60);
     await chrome.storage.local.set({ telemetryPins: pins });
   }
   return pins;
+}
+
+async function telemetryCacheAction(message) {
+  const stored = (await chrome.storage.local.get('telemetryCache')).telemetryCache;
+  const cache = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+  if (message.action === 'set' && typeof message.key === 'string' && message.key.trim() && message.probe && typeof message.probe === 'object') {
+    const key = message.key.trim().slice(0, 600);
+    cache[key] = message.probe;
+    const entries = Object.entries(cache).sort(([, a], [, b]) => (b?.testedAt || 0) - (a?.testedAt || 0)).slice(0, 50);
+    const trimmed = Object.fromEntries(entries);
+    await chrome.storage.local.set({ telemetryCache: trimmed });
+    return trimmed;
+  }
+  return cache;
 }
 
 async function llmApprovalsAction(message) {
@@ -386,6 +403,9 @@ async function handle(message, sender) {
     case 'telemetry-pins':
       if (!panelTab) throw new Error('Open the side panel to manage telemetry settings.');
       return cacheTask(() => telemetryPinsAction(message));
+    case 'telemetry-cache':
+      if (!panelTab) throw new Error('Open the side panel to manage cached telemetry.');
+      return cacheTask(() => telemetryCacheAction(message));
     case 'llm-approvals':
       if (!panelTab) throw new Error('Open the side panel to manage assistant approvals.');
       return cacheTask(() => llmApprovalsAction(message));

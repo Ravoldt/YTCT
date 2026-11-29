@@ -5,6 +5,30 @@
 import { estimatePromptCost, formatMoney } from './pricing.mjs';
 import { formatContextLabel, providerSpecFor } from './llm-config.mjs';
 
+export const DEFAULT_TELEMETRY_PINS = Object.freeze(['context', 'cost', 'web_search']);
+
+const CANONICAL_LABELS = Object.freeze({
+  model: { label: 'Model', shortLabel: 'Model' },
+  context: { label: 'Context window', shortLabel: 'Context' },
+  vram: { label: 'GPU VRAM', shortLabel: 'VRAM' },
+  input_tokens: { label: 'Input tokens', shortLabel: 'Input' },
+  cache_read: { label: 'Prompt cache hit', shortLabel: 'Cache hit' },
+  cache_write: { label: 'Prompt cache write', shortLabel: 'Cache write' },
+  output_tokens: { label: 'Output tokens', shortLabel: 'Output' },
+  reasoning_tokens: { label: 'Reasoning tokens', shortLabel: 'Reasoning' },
+  cost: { label: 'Est. prompt cost', shortLabel: 'Cost' },
+  speed: { label: 'Generation speed', shortLabel: 'Speed' },
+  prompt_time: { label: 'Prompt eval time', shortLabel: 'Prompt' },
+  load_time: { label: 'Model load time', shortLabel: 'Load' },
+  queue_time: { label: 'Queue time', shortLabel: 'Queue' },
+  total_time: { label: 'Total time', shortLabel: 'Total' },
+  web_search: { label: 'Web search', shortLabel: 'Search' },
+  tools_called: { label: 'Tools called', shortLabel: 'Tools' },
+  web_sources: { label: 'Web searches & links', shortLabel: 'Sources' },
+  service_tier: { label: 'Service tier', shortLabel: 'Tier' },
+  finish_reason: { label: 'Finish reason', shortLabel: 'Finish' },
+});
+
 function fmtCompactTokens(n) {
   const v = Math.floor(Number(n) || 0);
   if (v >= 1000000) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
@@ -440,5 +464,238 @@ export function buildTelemetryReport({
   };
   for (const src of extraSources) inspectExtra(src.obj, src.prefix, 0);
 
-  return { model: modelId, items };
+  return { model: modelId, items, live: true };
+}
+
+function hasPath(obj, ...paths) {
+  if (!obj || typeof obj !== 'object') return false;
+  for (const path of paths) {
+    let cur = obj;
+    let ok = true;
+    for (const seg of path.split('.')) {
+      if (cur && typeof cur === 'object' && Object.hasOwn(cur, seg) && cur[seg] !== undefined && cur[seg] !== null) {
+        cur = cur[seg];
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+// Builds pre-prompt telemetry from a cached Test probe (or known Ollama schema) using
+// real static metadata (Model, available Context) and '—' placeholders for per-prompt metrics.
+export function buildPrePromptTelemetry({
+  profile = null,
+  contextWindow = 0,
+  pricingEntry = null,
+  cachedProbe = null,
+  allowWebSearch = false,
+} = {}) {
+  if (!profile) return { model: '', items: [], live: false, tested: false };
+  const spec = providerSpecFor(profile);
+  const sample = cachedProbe?.sampleResponse || null;
+  const tested = !!(cachedProbe && (sample || cachedProbe.kind === 'ollama'));
+  const modelId = String(sample?.model || profile.model || '').trim();
+  const shortModel = modelId.includes('/') ? modelId.split('/').pop() : modelId;
+  const maxCtx = Math.floor(Number(contextWindow || profile.maxContext || pricingEntry?.maxInputTokens || 0)) || 0;
+  const availStr = maxCtx > 0 ? formatContextLabel(maxCtx) : '—';
+
+  if (!tested) {
+    return { model: modelId, items: [], live: false, tested: false };
+  }
+
+  const items = [];
+  const seen = new Set();
+  const add = (item) => {
+    if (!item?.key || seen.has(item.key)) return;
+    seen.add(item.key);
+    items.push(item);
+  };
+  const placeholder = (key, extra = {}) => {
+    const meta = CANONICAL_LABELS[key] || { label: humanizeKey(key.replace(/^extra:/, '')), shortLabel: humanizeKey(key.replace(/^extra:/, '')) };
+    add({
+      key,
+      label: extra.label || meta.label,
+      shortLabel: extra.shortLabel || meta.shortLabel,
+      value: extra.value ?? '—',
+      shortValue: extra.shortValue ?? '—',
+      tone: extra.tone ?? 'muted',
+      placeholder: extra.placeholder ?? true,
+      ...(extra.detail ? { detail: extra.detail } : {}),
+    });
+  };
+
+  if (modelId) {
+    add({ key: 'model', label: 'Model', shortLabel: 'Model', value: modelId, shortValue: shortModel, placeholder: false });
+  }
+  if (maxCtx > 0) {
+    add({
+      key: 'context',
+      label: 'Context window',
+      shortLabel: 'Context',
+      value: `— / ${availStr}`,
+      shortValue: `— / ${availStr}`,
+      tone: 'muted',
+      placeholder: true,
+    });
+  }
+
+  if (cachedProbe.kind === 'ollama' || profile.provider === 'ollama') {
+    placeholder('vram');
+    placeholder('input_tokens');
+    placeholder('output_tokens');
+    placeholder('speed');
+    placeholder('prompt_time');
+    placeholder('load_time');
+    placeholder('total_time');
+    placeholder('finish_reason');
+    return { model: modelId, items, live: false, tested: true, testedAt: cachedProbe.testedAt || 0 };
+  }
+
+  const rawUsage = (sample?.rawUsage && typeof sample.rawUsage === 'object')
+    ? sample.rawUsage
+    : (sample?.usage && typeof sample.usage === 'object' ? sample.usage : {});
+  const rawTimings = (sample?.rawTimings && typeof sample.rawTimings === 'object') ? sample.rawTimings : {};
+
+  if (hasPath(rawUsage, 'prompt_tokens', 'input_tokens')) placeholder('input_tokens');
+  if (hasPath(rawUsage, 'prompt_tokens_details.cached_tokens', 'cache_read_input_tokens', 'prompt_cache_hit_tokens')
+    || hasPath(rawTimings, 'cache_n')
+    || (pricingEntry?.cacheReadPerToken > 0)) {
+    placeholder('cache_read');
+  }
+  if (hasPath(rawUsage, 'cache_creation_input_tokens', 'prompt_tokens_details.cache_write_tokens')
+    || (pricingEntry?.cacheWritePerToken > 0)) {
+    placeholder('cache_write');
+  }
+  if (hasPath(rawUsage, 'completion_tokens', 'output_tokens')) placeholder('output_tokens');
+  if (hasPath(rawUsage, 'completion_tokens_details.reasoning_tokens', 'output_tokens_details.reasoning_tokens', 'reasoning_tokens')
+    || pricingEntry?.supportsReasoning
+    || profile.thinkingCapabilities?.supported === true) {
+    placeholder('reasoning_tokens');
+  }
+
+  if (!spec.local) {
+    const hasRates = profile.pricingMode === 'custom'
+      ? (profile.pricing?.input > 0 || profile.pricing?.output > 0)
+      : !!(pricingEntry?.inputPerToken || pricingEntry?.outputPerToken || hasPath(rawUsage, 'cost', 'total_cost'));
+    placeholder('cost', {
+      detail: hasRates ? 'Awaiting first prompt' : 'Set rates in Settings → LLM',
+    });
+  }
+
+  if (hasPath(rawTimings, 'predicted_per_second') || hasPath(rawUsage, 'tokens_per_second', 'completion_time')) {
+    placeholder('speed');
+  }
+  if (hasPath(rawUsage, 'prompt_time') || hasPath(rawTimings, 'prompt_ms')) {
+    placeholder('prompt_time');
+  }
+  if (hasPath(rawUsage, 'queue_time')) placeholder('queue_time');
+  if (hasPath(rawUsage, 'total_time') || hasPath(rawTimings, 'predicted_ms')) placeholder('total_time');
+
+  if (spec.webSearchCapable || pricingEntry?.supportsWebSearch) {
+    add({
+      key: 'web_search',
+      label: 'Web search',
+      shortLabel: 'Search',
+      value: allowWebSearch ? 'Ready' : 'Off',
+      shortValue: allowWebSearch ? 'Ready' : 'Off',
+      tone: 'muted',
+      placeholder: true,
+    });
+  }
+  if (typeof sample?.serviceTier === 'string' && sample.serviceTier.trim()) {
+    add({
+      key: 'service_tier',
+      label: 'Service tier',
+      shortLabel: 'Tier',
+      value: sample.serviceTier.trim(),
+      shortValue: sample.serviceTier.trim(),
+      tone: 'muted',
+      placeholder: false,
+    });
+  }
+  if (sample?.finish) placeholder('finish_reason');
+
+  // Preserve any extra provider-specific scalar keys returned by the test response.
+  const inspectProbe = (obj, pathPrefix = '', depth = 0) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 1) return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === null || v === undefined || v === '') continue;
+      const fullKey = pathPrefix ? `${pathPrefix}.${k}` : k;
+      const lowerKey = fullKey.toLowerCase();
+      if (HANDLED_KEYS.has(lowerKey) || HANDLED_KEYS.has(k.toLowerCase())) continue;
+      if (typeof v === 'object' && !Array.isArray(v)) {
+        inspectProbe(v, fullKey, depth + 1);
+        continue;
+      }
+      if (Array.isArray(v)) continue;
+      const label = humanizeKey(fullKey);
+      placeholder('extra:' + lowerKey, {
+        label,
+        shortLabel: label.length > 16 ? label.slice(0, 15) + '…' : label,
+      });
+    }
+  };
+  inspectProbe(rawUsage, '', 0);
+  inspectProbe(rawTimings, '', 0);
+
+  return { model: modelId, items, live: false, tested: true, testedAt: cachedProbe.testedAt || 0 };
+}
+
+// Builds placeholder pinned-strip items when >=1 item is pinned even before Test or a prompt runs.
+export function buildPinnedPreviewItems({
+  pins = [],
+  report = null,
+  profile = null,
+  contextWindow = 0,
+} = {}) {
+  const pinList = [...pins];
+  if (!pinList.length || !profile) return [];
+  const spec = providerSpecFor(profile);
+  const byKey = new Map((report?.items || []).map((item) => [item.key, item]));
+  const maxCtx = Math.floor(Number(contextWindow || profile.maxContext || 0)) || 0;
+  const availStr = maxCtx > 0 ? formatContextLabel(maxCtx) : '—';
+  const out = [];
+  for (const key of pinList) {
+    if (byKey.has(key)) {
+      out.push(byKey.get(key));
+      continue;
+    }
+    // Skip cloud-only cost placeholder on local providers unless actually present.
+    if (key === 'cost' && spec.local) continue;
+    // If we already have a live response from this model and it didn't report this metric, don't show bogus N/A.
+    if (report?.live) continue;
+    if (key === 'context') {
+      out.push({
+        key: 'context',
+        label: 'Context window',
+        shortLabel: 'Context',
+        value: maxCtx > 0 ? `— / ${availStr}` : '—',
+        shortValue: maxCtx > 0 ? `— / ${availStr}` : '—',
+        tone: 'muted',
+        placeholder: true,
+      });
+    } else if (key === 'model' && profile.model) {
+      const shortModel = profile.model.includes('/') ? profile.model.split('/').pop() : profile.model;
+      out.push({ key: 'model', label: 'Model', shortLabel: 'Model', value: profile.model, shortValue: shortModel });
+    } else {
+      const meta = CANONICAL_LABELS[key] || {
+        label: humanizeKey(key.replace(/^extra:/, '')),
+        shortLabel: humanizeKey(key.replace(/^extra:/, '')),
+      };
+      out.push({
+        key,
+        label: meta.label,
+        shortLabel: meta.shortLabel.length > 16 ? meta.shortLabel.slice(0, 15) + '…' : meta.shortLabel,
+        value: '—',
+        shortValue: '—',
+        tone: 'muted',
+        placeholder: true,
+      });
+    }
+  }
+  return out;
 }

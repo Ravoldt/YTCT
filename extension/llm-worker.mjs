@@ -534,6 +534,17 @@ async function testChat(profile, key, signal) {
   if (!result.response) throw providerError(result.status, result.raw, profile, endpoint, key);
   const data = await boundedResponse(result.response).json();
   if (!Array.isArray(data?.choices) || !data.choices.length) throw new Error('The selected model did not return a chat response.');
+  const reader = makeStreamReader();
+  try { reader.apply(data); } catch {}
+  return {
+    model: reader.model || profile.model,
+    finish: reader.finish || '',
+    serviceTier: reader.serviceTier || '',
+    usage: reader.usage,
+    rawUsage: reader.rawUsage,
+    rawTimings: reader.rawTimings,
+    toolsInfo: reader.toolsInfo,
+  };
 }
 
 async function requestProfile(message = {}) {
@@ -658,6 +669,7 @@ export async function testLlmConnection(message = {}) {
         }
         return {
           ok: true, mode: 'models', provider: profile.provider, models, modelMeta,
+          telemetryProbe: { kind: 'ollama', testedAt: Date.now() },
           latency: listed.latency,
         };
       }
@@ -672,9 +684,10 @@ export async function testLlmConnection(message = {}) {
       if (modelError) throw modelError;
       throw new Error('The provider returned no models. Enter a model ID and test again.');
     }
-    await testChat(profile, key, AbortSignal.timeout(12000));
+    const sampleResponse = await testChat(profile, key, AbortSignal.timeout(12000));
     return {
       ok: true, mode: 'chat', provider: profile.provider, models, modelMeta,
+      telemetryProbe: { kind: 'chat', sampleResponse, testedAt: Date.now() },
       latency: Date.now() - started,
     };
   } catch (error) {
