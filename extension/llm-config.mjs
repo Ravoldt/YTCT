@@ -53,11 +53,11 @@ export const PROVIDERS = Object.freeze({
   gemini: preset('gemini', 'Google Gemini', {
     defaultEndpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
     defaultModel: 'gemini-2.5-flash',
-    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    models: ['gemini-4-neon', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.5-pro'],
     webSearchCapable: true,
     signupUrl: 'https://aistudio.google.com/apikey',
     docsUrl: 'https://ai.google.dev/gemini-api/docs/openai',
-    help: 'Uses Gemini’s OpenAI-compatible endpoint.',
+    help: 'Uses Gemini’s API (native grounding when web search is enabled).',
   }),
   openrouter: preset('openrouter', 'OpenRouter', {
     defaultEndpoint: 'https://openrouter.ai/api/v1',
@@ -73,8 +73,9 @@ export const PROVIDERS = Object.freeze({
   }),
   deepseek: preset('deepseek', 'DeepSeek', {
     defaultEndpoint: 'https://api.deepseek.com',
-    defaultModel: 'deepseek-chat',
-    models: ['deepseek-chat', 'deepseek-reasoner'],
+    defaultModel: 'deepseek-flash',
+    models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
+    webSearchCapable: true,
     signupUrl: 'https://platform.deepseek.com/api_keys',
     docsUrl: 'https://api-docs.deepseek.com/',
     help: 'Uses DeepSeek’s OpenAI-compatible chat API.',
@@ -229,6 +230,7 @@ export const THINKING_LEVELS = Object.freeze(['default', 'off', 'on', 'low', 'me
 export const MAX_CONTEXT_LIMIT = 2097152;
 export const MIN_CONTEXT_LIMIT = 1024;
 export const DEFAULT_LOCAL_CONTEXT = 32768;
+export const DEFAULT_LOCAL_IDLE_SECONDS = 120;
 
 const text = (value, limit) => String(value ?? '').trim().slice(0, limit);
 const number = (value, fallback = 0) => {
@@ -295,6 +297,10 @@ export function knownModelCapabilities(provider, modelId) {
     contextLength = 200000;
     maxOutputTokens = 8192;
     thinking = { supported: false, levels: ['default'] };
+  } else if (/^gemini-4|^gemini-neon/.test(leaf)) {
+    contextLength = 1048576;
+    maxOutputTokens = 65536;
+    thinking = { supported: true, levels: ['default', 'low', 'medium', 'high'] };
   } else if (/^gemini-2\.5|^gemini-3/.test(leaf)) {
     contextLength = 1048576;
     maxOutputTokens = 65536;
@@ -303,6 +309,10 @@ export function knownModelCapabilities(provider, modelId) {
     contextLength = 1048576;
     maxOutputTokens = 8192;
     thinking = { supported: /thinking/.test(leaf), levels: /thinking/.test(leaf) ? ['default', 'off', 'low', 'medium', 'high'] : ['default'] };
+  } else if (/^deepseek-v4|^deepseek-flash/.test(leaf)) {
+    contextLength = 1048576;
+    maxOutputTokens = 131072;
+    thinking = { supported: true, levels: ['default', 'off', 'on'] };
   } else if (/^deepseek-reasoner|^deepseek-r1/.test(leaf)) {
     contextLength = 131072;
     maxOutputTokens = 65536;
@@ -431,7 +441,7 @@ export function defaultProfile(provider = 'cloud') {
   const caps = knownModelCapabilities(PROVIDERS[provider] ? provider : 'cloud', spec.defaultModel);
   return {
     id: globalThis.crypto?.randomUUID?.() || 'llm-' + Date.now(),
-    label: spec.label,
+    label: spec.defaultModel || spec.label,
     name: '',
     provider: PROVIDERS[provider] ? provider : 'cloud',
     endpoint: spec.defaultEndpoint,
@@ -441,6 +451,7 @@ export function defaultProfile(provider = 'cloud') {
     maxContext: caps.contextLength,
     maxOutputTokens: caps.maxOutputTokens || 0,
     thinkingCapabilities: caps.thinking,
+    idleUnloadSeconds: spec.local ? DEFAULT_LOCAL_IDLE_SECONDS : 0,
     allowWebSearch: false,
     pricingMode: 'auto',
     pricing: { input: 0, output: 0, cacheRead: 0, webSearch: 0 },
@@ -479,9 +490,16 @@ export function normalizeProfile(raw, index = 0) {
   const pricingMode = raw?.pricingMode === 'custom' ? 'custom'
     : raw?.pricingMode === 'auto' ? 'auto'
       : (pricing.input > 0 || pricing.output > 0 || pricing.cacheRead > 0 || pricing.webSearch > 0) ? 'custom' : 'auto';
+  const rawIdle = raw?.idleUnloadSeconds;
+  const idleUnloadSeconds = !spec.local ? 0
+    : (rawIdle === undefined || rawIdle === null || rawIdle === '')
+      ? DEFAULT_LOCAL_IDLE_SECONDS
+      : Math.min(3600, Math.max(0, Math.floor(Number(rawIdle) || 0)));
+  const rawLabel = text(raw?.label, 60);
+  const label = (!rawLabel || (model && rawLabel === spec.label)) ? (model || spec.label) : rawLabel;
   return {
     id: safeId(raw?.id) || (globalThis.crypto?.randomUUID?.() || 'llm-' + Date.now() + '-' + index),
-    label: text(raw?.label, 60) || spec.label,
+    label,
     name: text(raw?.name, 32),
     provider,
     endpoint: provider === 'ollama' ? spec.defaultEndpoint : (text(raw?.endpoint, 400) || spec.defaultEndpoint),
@@ -491,6 +509,7 @@ export function normalizeProfile(raw, index = 0) {
     maxContext,
     maxOutputTokens,
     thinkingCapabilities,
+    idleUnloadSeconds,
     allowWebSearch: raw?.allowWebSearch === true,
     pricingMode,
     pricing,
@@ -517,14 +536,8 @@ export function activeProfile(config) {
 
 export function assistantLabel(config) {
   const profile = activeProfile(config);
-  const custom = text(profile?.name, 32);
-  if (custom) return custom;
-  const model = text(profile?.model, 160);
-  const leaf = (model || text(profile?.label || 'LLM', 60)).split('/').pop().split(':')[0];
-  const stripped = leaf.replace(/^local\s+/i, '').replace(/\d+(?:\.\d+)*$/, '') || leaf;
-  const word = stripped.split(/[\s_-]/)[0] || stripped || 'LLM';
-  const label = word[0].toUpperCase() + word.slice(1);
-  return /^gpt$/i.test(label) ? 'GPT' : label;
+  if (!profile) return 'LLM';
+  return text(profile.label, 60) || text(profile.model, 60) || 'LLM';
 }
 
 export function providerSpecFor(profile) {

@@ -150,7 +150,7 @@ export async function readChatStream(response, update, signal) {
 }
 
 export async function askOllama(session, history, question, settings, onChange, signal, {
-  model = '', thinking = 'default',
+  model = '', thinking = 'default', idleUnloadSeconds = 120,
 } = {}) {
   if (!model) throw new Error('Select an Ollama model in Settings → LLM.');
   let budgetScale = 1;
@@ -159,23 +159,29 @@ export async function askOllama(session, history, question, settings, onChange, 
       : thinking === 'on' ? true : thinking;
   let triedThinkFallback = false;
   let retryWithoutThinking = false;
+  const idleSec = Number.isFinite(Number(idleUnloadSeconds)) ? Math.max(0, Math.min(3600, Math.floor(Number(idleUnloadSeconds)))) : 120;
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15 * 60000)]);
   for (;;) {
     const context = YTCT.buildAiContext(session, history, question, settings, budgetScale);
     let visible = false;
     let result;
+    const startedAt = performance.now();
+    let firstTokenAt = 0;
+    let firstContentAt = 0;
     try {
       const response = await request('/api/chat', {
         model,
         messages: context.messages,
         stream: true,
-        keep_alive: keepAlive,
+        ...(idleSec > 0 ? { keep_alive: idleSec } : {}),
         truncate: false,
         shift: false,
         ...(retryWithoutThinking ? { think: false } : think !== undefined ? { think } : {}),
         options: { num_ctx: session.contextWindow, num_predict: -1 },
       }, requestSignal);
       result = await readChatStream(response, (update) => {
+        if (!firstTokenAt && (update.content || update.thinking)) firstTokenAt = performance.now();
+        if (!firstContentAt && update.content) firstContentAt = performance.now();
         if (update.content.trim()) visible = true;
         onChange({ ...update, links: context.links });
       }, requestSignal);
@@ -193,9 +199,17 @@ export async function askOllama(session, history, question, settings, onChange, 
       onChange({ status: 'Retrying with less source text…' });
       continue;
     }
+    const finishedAt = performance.now();
+    const clientTimings = {
+      promptSec: firstTokenAt > startedAt ? (firstTokenAt - startedAt) / 1000 : 0,
+      generationSec: firstTokenAt > 0 && finishedAt > firstTokenAt ? (finishedAt - firstTokenAt) / 1000 : 0,
+      contentSec: firstContentAt > 0 && finishedAt > firstContentAt ? (finishedAt - firstContentAt) / 1000 : 0,
+      totalSec: finishedAt > startedAt ? (finishedAt - startedAt) / 1000 : 0,
+    };
     if (result.content.trim()) {
       return {
         ...result,
+        clientTimings,
         usage: {
           prompt_tokens: Number(result.metrics?.prompt_eval_count) || 0,
           completion_tokens: Number(result.metrics?.eval_count) || 0,

@@ -158,6 +158,134 @@ export async function activeOllamaModel(profileId, destination) {
   return profile.model;
 }
 
+export async function activeLocalProfile(profileId, destination) {
+  const { config } = await readState();
+  const profile = config.profiles.find((row) => row.id === profileId);
+  if (!profile || !providerSpecFor(profile).local || profileDestination(profile) !== destination) {
+    throw new Error('The local LLM profile changed. Review the destination and try again.');
+  }
+  return profile;
+}
+
+export function llamaCppUnloadEndpoint(endpoint) {
+  const base = canonicalEndpoint(endpoint);
+  const root = base.replace(/\/v1(?:\/chat\/completions)?$/i, '').replace(/\/chat\/completions$/i, '');
+  return root + '/models/unload';
+}
+
+export async function unloadLocalServerModel({ provider, endpoint, model, profileId = '' } = {}) {
+  if (!model || !endpoint) return { ok: false, skipped: true };
+  if (provider !== 'llamacpp' && provider !== 'lmstudio' && provider !== 'openwebui') {
+    return { ok: false, unsupported: true };
+  }
+  const base = canonicalEndpoint(endpoint);
+  const profile = normalizeProfile({ id: profileId, provider, endpoint: base, model });
+  try {
+    await ensureHostAccess(profile);
+  } catch {
+    return { ok: false, denied: true };
+  }
+  const { config, keys } = await readState();
+  const saved = profileId ? config.profiles.find((row) => row.id === profileId) : null;
+  const key = saved && credentialScope(saved) === credentialScope(profile) ? keyFor(keys, saved) : '';
+  const headers = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    ...providerHeaders(profile, key, 'models'),
+  };
+  const postUnload = (url, payload) => fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+    credentials: 'omit',
+    redirect: 'error',
+  });
+  const tryOpenWebUiUnload = async (url) => {
+    const payloads = [{ model }, { model_id: model }, { id: model }];
+    let lastStatus = 0;
+    for (const payload of payloads) {
+      const res = await postUnload(url, payload);
+      lastStatus = res.status;
+      if (res.ok) return { ok: true };
+      if (res.status !== 422) break;
+    }
+    return { ok: false, status: lastStatus };
+  };
+  try {
+    const origin = new URL(base).origin;
+    if (provider === 'openwebui') {
+      const primary = await tryOpenWebUiUnload(origin + '/api/models/unload');
+      if (primary.ok) return { ok: true };
+      let lastStatus = primary.status || 0;
+      if ([404, 405, 501].includes(lastStatus)) {
+        for (const fallbackUrl of [origin + '/openai/models/unload', origin + '/models/unload']) {
+          const res = await postUnload(fallbackUrl, { model });
+          lastStatus = res.status;
+          if (res.ok) return { ok: true };
+          if (![404, 405, 501].includes(res.status)) break;
+        }
+      }
+      if ([404, 405, 501].includes(lastStatus)) return { ok: false, unsupported: true };
+      return { ok: false, status: lastStatus };
+    }
+    if (provider === 'llamacpp') {
+      const candidates = [...new Set([
+        llamaCppUnloadEndpoint(base),
+        base.replace(/\/chat\/completions$/i, '') + '/models/unload',
+        origin + '/api/models/unload',
+      ])];
+      let lastStatus = 0;
+      for (const url of candidates) {
+        if (url.endsWith('/api/models/unload')) {
+          const ow = await tryOpenWebUiUnload(url);
+          if (ow.ok) return { ok: true };
+          lastStatus = ow.status || 0;
+        } else {
+          const res = await postUnload(url, { model });
+          lastStatus = res.status;
+          if (res.ok) return { ok: true };
+        }
+        if (![404, 405, 501].includes(lastStatus)) break;
+      }
+      if ([404, 405, 501].includes(lastStatus)) return { ok: false, unsupported: true };
+      return { ok: false, status: lastStatus };
+    }
+    // LM Studio native REST v1 unload: look up loaded instance_id first, fall back to model ID.
+    let instanceIds = [];
+    try {
+      const listRes = await fetch(origin + '/api/v1/models', {
+        headers: { Accept: 'application/json', ...providerHeaders(profile, key, 'models') },
+        signal: AbortSignal.timeout(5000),
+        credentials: 'omit',
+        redirect: 'error',
+      });
+      if (listRes.ok) {
+        const data = await boundedResponse(listRes, 512 * 1024).json();
+        const rows = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+        for (const row of rows) {
+          const matchesModel = row?.key === model || row?.id === model || row?.model === model;
+          if (!matchesModel) continue;
+          if (Array.isArray(row?.loaded_instances)) {
+            for (const inst of row.loaded_instances) {
+              if (typeof inst?.id === 'string' && inst.id) instanceIds.push(inst.id);
+            }
+          }
+        }
+      }
+    } catch {}
+    if (!instanceIds.length) instanceIds = [model];
+    let unloaded = false;
+    for (const instanceId of instanceIds) {
+      const res = await postUnload(origin + '/api/v1/models/unload', { instance_id: instanceId });
+      if (res.ok) unloaded = true;
+    }
+    return { ok: unloaded };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function chatProfile(profileId, destination) {
   const { config, keys } = await readState();
   const profile = profileId
@@ -229,6 +357,20 @@ function scrubKey(text, key) {
   const encoded = encodeURIComponent(key);
   if (encoded !== key) out = out.split(encoded).join('[API key]');
   return out;
+}
+
+// Never mutate error.message directly — DOMException (e.g. AbortSignal.timeout) exposes a getter-only .message.
+function scrubError(error, key) {
+  const rawMessage = error?.name === 'TimeoutError'
+    ? 'Timed out waiting for the model to respond.'
+    : (error?.message || String(error || 'Request failed.'));
+  const wrapped = new Error(scrubKey(rawMessage, key));
+  if (error && typeof error === 'object') {
+    if (error.status !== undefined) wrapped.status = error.status;
+    if (error.code !== undefined) wrapped.code = error.code;
+    if (error.endpoint !== undefined) wrapped.endpoint = error.endpoint;
+  }
+  return wrapped;
 }
 
 function providerError(status, raw, profile, endpoint, key) {
@@ -376,9 +518,108 @@ function approxPromptTokens(messages) {
   return Math.ceil(chars / 3.5);
 }
 
+function isNativeGeminiEndpoint(profile) {
+  if (profile?.provider !== 'gemini') return false;
+  try {
+    return new URL(canonicalEndpoint(profile.endpoint)).hostname.toLowerCase() === 'generativelanguage.googleapis.com';
+  } catch {
+    return false;
+  }
+}
+
+function geminiThinkingConfig(modelId, level) {
+  if (!level || level === 'default') return null;
+  const leaf = String(modelId || '').toLowerCase().replace(/^models\//, '');
+  if (/^gemini-2\.5/.test(leaf)) {
+    const budget = level === 'off' ? 0 : level === 'low' ? 1024 : level === 'high' ? 24576 : 8192;
+    return { thinkingBudget: budget };
+  }
+  const mapped = level === 'off' ? 'MINIMAL'
+    : level === 'low' ? 'LOW'
+      : level === 'high' ? 'HIGH'
+        : 'MEDIUM';
+  return { thinkingLevel: mapped };
+}
+
+async function requestNativeGeminiChat(profile, key, messages, thinking, signal, options = {}) {
+  const modelId = String(profile.model || '').trim().replace(/^models\//i, '');
+  if (!modelId) throw new Error('Enter or select a model first.');
+  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/'
+    + encodeURIComponent(modelId) + ':streamGenerateContent?alt=sse';
+  const systemParts = [];
+  const contents = [];
+  for (const msg of messages || []) {
+    const text = String(msg?.content || '');
+    if (!text) continue;
+    if (msg.role === 'system') {
+      systemParts.push({ text });
+      continue;
+    }
+    const role = msg.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === role) prev.parts.push({ text });
+    else contents.push({ role, parts: [{ text }] });
+  }
+  const body = { contents };
+  if (systemParts.length) body.systemInstruction = { parts: systemParts };
+  if (options.allowWebSearch) body.tools = [{ google_search: {} }];
+
+  const generationConfig = {};
+  const maxOut = Math.floor(Number(
+    options.maxOutputTokens || profile.maxOutputTokens
+    || knownModelCapabilities(profile.provider, profile.model).maxOutputTokens || 0,
+  )) || 0;
+  const ctxLimit = Math.floor(Number(options.contextWindow || effectiveContextWindow(profile))) || 0;
+  if (maxOut > 0) {
+    const headroom = ctxLimit > 0 ? Math.max(2048, ctxLimit - approxPromptTokens(messages) - 512) : maxOut;
+    generationConfig.maxOutputTokens = Math.min(maxOut, headroom);
+  }
+  const level = profile.thinkingCapabilities?.supported === false ? 'default' : (thinking || profile.thinking || 'default');
+  const thinkingConfig = geminiThinkingConfig(modelId, level);
+  if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
+  if (Object.keys(generationConfig).length) body.generationConfig = generationConfig;
+
+  const headers = {
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+    'x-goog-api-key': key,
+  };
+  const send = async () => {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(body), signal, credentials: 'omit', redirect: 'error',
+      });
+      if (response.ok) return { response };
+      return { status: response.status, raw: await boundedResponse(response, 65536).text() };
+    } catch (error) {
+      signal.throwIfAborted();
+      throw friendlyFetchError(error, endpoint, profile, key);
+    }
+  };
+  let result = await send();
+  if (result.status === 400 && body.generationConfig?.thinkingConfig && /thinking/i.test(result.raw)) {
+    delete body.generationConfig.thinkingConfig;
+    if (!Object.keys(body.generationConfig).length) delete body.generationConfig;
+    result = await send();
+  }
+  if (result.status === 400 && body.generationConfig?.maxOutputTokens && /maxoutputtokens|max_output_tokens|exceed|range/i.test(result.raw)) {
+    delete body.generationConfig.maxOutputTokens;
+    if (!Object.keys(body.generationConfig).length) delete body.generationConfig;
+    result = await send();
+  }
+  if (result.response) return result.response;
+  throw providerError(result.status, result.raw, profile, endpoint, key);
+}
+
 async function requestChat(profile, key, messages, thinking, signal, options = {}) {
   if (providerKeyRequired(profile) && !key) {
     throw new Error('Add an API key for ' + profile.label + ' in Settings → LLM.');
+  }
+  const allowWebSearch = typeof options.allowWebSearch === 'boolean' ? options.allowWebSearch : !!profile.allowWebSearch;
+  // Gemini's OpenAI-compatible endpoint rejects native `google_search` grounding tools;
+  // route Google Search-enabled Gemini requests through Gemini's native streaming endpoint on the same origin.
+  if (allowWebSearch && isNativeGeminiEndpoint(profile)) {
+    return requestNativeGeminiChat(profile, key, messages, thinking, signal, { ...options, allowWebSearch });
   }
   const endpoint = chatEndpoint(profile);
   if (!endpoint) throw new Error('Enter a valid base URL in Settings → LLM.');
@@ -400,11 +641,13 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
   }
 
   if (!spec.local) body.stream_options = { include_usage: true };
+  if (profile.provider === 'lmstudio' && Number(profile.idleUnloadSeconds) > 0) {
+    body.ttl = Math.floor(Number(profile.idleUnloadSeconds));
+  }
   const effort = profile.thinkingCapabilities?.supported === false ? '' : reasoningEffort(thinking || profile.thinking);
   if (effort) body.reasoning_effort = effort;
 
   // Per-provider web search / built-in tool permission controls.
-  const allowWebSearch = typeof options.allowWebSearch === 'boolean' ? options.allowWebSearch : !!profile.allowWebSearch;
   if (profile.provider === 'perplexity') {
     if (!allowWebSearch) body.disable_search = true;
   } else if (profile.provider === 'openrouter') {
@@ -415,6 +658,12 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     if (allowWebSearch) body.tools = [{ google_search: {} }];
   } else if (profile.provider === 'openai') {
     if (allowWebSearch && /search/i.test(profile.model)) body.web_search_options = {};
+  } else if (profile.provider === 'deepseek') {
+    if (allowWebSearch) {
+      body.tools = /deepseek-v4-pro/i.test(profile.model)
+        ? [{ type: 'web_search' }]
+        : [{ type: 'deepseek_web_search' }, { type: 'deepseek_read_url' }];
+    }
   } else if (profile.provider === 'zai') {
     if (allowWebSearch) body.tools = [{ type: 'web_search', web_search: { enable: true } }];
   }
@@ -441,12 +690,21 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     delete body.stream_options;
     result = await send();
   }
+  if (result.status === 400 && body.ttl !== undefined && /ttl|unknown field|unrecognized/i.test(result.raw)) {
+    delete body.ttl;
+    result = await send();
+  }
   if (result.status === 400 && body.reasoning_effort && /reasoning_effort/i.test(result.raw)) {
     delete body.reasoning_effort;
     result = await send();
   }
+  if (result.status === 400 && profile.provider === 'deepseek' && Array.isArray(body.tools) && body.tools.length === 2
+    && /tool|deepseek_read_url|deepseek_web_search|invalid|unsupported|not supported/i.test(result.raw)) {
+    body.tools = [{ type: 'deepseek_web_search' }];
+    result = await send();
+  }
   if (result.status === 400 && (body.plugins || body.search_parameters || body.disable_search || body.web_search_options || body.tools)
-    && /plugin|search_parameters|disable_search|web_search|google_search|tools|unknown field|unrecognized|not supported/i.test(result.raw)) {
+    && /plugin|search_parameters|disable_search|web_search|google_search|deepseek_web_search|deepseek_read_url|tools|unknown field|unrecognized|not supported/i.test(result.raw)) {
     delete body.plugins;
     delete body.search_parameters;
     delete body.disable_search;
@@ -482,7 +740,9 @@ async function fetchProviderModels(profile, key, signal) {
   try {
     response = await fetch(endpoint, { headers, signal, credentials: 'omit', redirect: 'error' });
   } catch (error) {
-    signal.throwIfAborted();
+    if (signal.aborted && error?.name !== 'TimeoutError' && signal.reason?.name !== 'TimeoutError') {
+      signal.throwIfAborted();
+    }
     throw friendlyFetchError(error, endpoint, profile, key);
   }
   if (!response.ok) {
@@ -521,7 +781,9 @@ async function testChat(profile, key, signal) {
       if (response.ok) return { response };
       return { status: response.status, raw: await boundedResponse(response, 65536).text() };
     } catch (error) {
-      signal.throwIfAborted();
+      if (signal.aborted && error?.name !== 'TimeoutError' && signal.reason?.name !== 'TimeoutError') {
+        signal.throwIfAborted();
+      }
       throw friendlyFetchError(error, endpoint, profile, key);
     }
   };
@@ -571,8 +833,7 @@ export async function listLlmModels(message = {}) {
       latency: result.latency,
     };
   } catch (error) {
-    error.message = scrubKey(error.message || String(error), key);
-    throw error;
+    throw scrubError(error, key);
   }
 }
 
@@ -684,15 +945,15 @@ export async function testLlmConnection(message = {}) {
       if (modelError) throw modelError;
       throw new Error('The provider returned no models. Enter a model ID and test again.');
     }
-    const sampleResponse = await testChat(profile, key, AbortSignal.timeout(12000));
+    const testTimeoutMs = providerSpecFor(profile).local ? 60000 : 15000;
+    const sampleResponse = await testChat(profile, key, AbortSignal.timeout(testTimeoutMs));
     return {
       ok: true, mode: 'chat', provider: profile.provider, models, modelMeta,
       telemetryProbe: { kind: 'chat', sampleResponse, testedAt: Date.now() },
       latency: Date.now() - started,
     };
   } catch (error) {
-    error.message = scrubKey(error.message || String(error), key);
-    throw error;
+    throw scrubError(error, key);
   }
 }
 
@@ -746,7 +1007,7 @@ function makeStreamReader() {
       }
       if (data.web_search.length) { webSearchUsed = true; toolNames.push('web_search'); }
     }
-    for (const gm of [data?.groundingMetadata, data?.grounding_metadata, choice?.grounding_metadata, choice?.message?.grounding_metadata]) {
+    for (const gm of [data?.groundingMetadata, data?.grounding_metadata, choice?.groundingMetadata, choice?.grounding_metadata, choice?.message?.grounding_metadata]) {
       if (!gm || typeof gm !== 'object') continue;
       if (Array.isArray(gm.webSearchQueries)) {
         for (const q of gm.webSearchQueries) if (typeof q === 'string') toolQueries.push(q);
@@ -762,6 +1023,19 @@ function makeStreamReader() {
         }
       }
       if (toolQueries.length || toolSources.length) { webSearchUsed = true; toolNames.push('google_search'); }
+    }
+    for (const srcList of [data?.sources, choice?.message?.sources, delta?.sources]) {
+      if (!Array.isArray(srcList)) continue;
+      for (const s of srcList) {
+        if (typeof s === 'string') {
+          toolSources.push({ url: s, title: '' });
+          webSearchUsed = true;
+        } else if (s && typeof s === 'object' && (s.url || s.uri || s.link)) {
+          toolSources.push({ url: s.url || s.uri || s.link, title: s.title || s.site_name || '' });
+          webSearchUsed = true;
+        }
+      }
+      if (srcList.length) toolNames.push('deepseek_web_search');
     }
     for (const annList of [delta?.annotations, choice?.message?.annotations, data?.annotations]) {
       if (!Array.isArray(annList)) continue;
@@ -814,10 +1088,37 @@ function makeStreamReader() {
       throw new Error(typeof error === 'string' ? error : (error.message || 'The provider returned an error.'));
     }
     if (typeof data.model === 'string' && data.model.trim()) model = data.model.trim();
+    else if (typeof data.modelVersion === 'string' && data.modelVersion.trim()) model = data.modelVersion.trim();
     if (typeof data.service_tier === 'string' && data.service_tier.trim()) serviceTier = data.service_tier.trim();
     if (data.usage && typeof data.usage === 'object') {
       usage = usageFor(data.usage) || usage;
       rawUsage = mergePlainObject(rawUsage, data.usage);
+      const stu = data.usage.server_tool_use;
+      if (stu && typeof stu === 'object') {
+        if (Number(stu.tool_search) > 0) { webSearchUsed = true; toolNames.push('deepseek_web_search'); }
+        if (Number(stu.tool_fetch) > 0) { webSearchUsed = true; toolNames.push('deepseek_read_url'); }
+        if (Number(stu.tool_image_search) > 0) { webSearchUsed = true; toolNames.push('deepseek_image_search'); }
+      }
+    }
+    if (data.usageMetadata && typeof data.usageMetadata === 'object') {
+      const um = data.usageMetadata;
+      const promptTok = Math.floor(Number(um.promptTokenCount) || 0);
+      const candTok = Math.floor(Number(um.candidatesTokenCount) || 0);
+      const thoughtTok = Math.floor(Number(um.thoughtsTokenCount) || 0);
+      const cachedTok = Math.floor(Number(um.cachedContentTokenCount) || 0);
+      const outTok = candTok + thoughtTok;
+      const totalTok = Math.floor(Number(um.totalTokenCount) || 0) || (promptTok + outTok);
+      const mappedUsage = {
+        prompt_tokens: promptTok,
+        completion_tokens: outTok,
+        ...(um.candidatesTokenCount !== undefined ? { response_tokens: candTok } : {}),
+        total_tokens: totalTok,
+        ...(cachedTok > 0 ? { prompt_tokens_details: { cached_tokens: cachedTok } } : {}),
+        ...(thoughtTok > 0 ? { completion_tokens_details: { reasoning_tokens: thoughtTok } } : {}),
+        ...(Number(um.toolUsePromptTokenCount) > 0 ? { tool_use_prompt_tokens: Math.floor(Number(um.toolUsePromptTokenCount)) } : {}),
+      };
+      usage = usageFor(mappedUsage) || usage;
+      rawUsage = mergePlainObject(rawUsage, mappedUsage);
     }
     if (data.x_groq?.usage && typeof data.x_groq.usage === 'object') {
       usage = usageFor(data.x_groq.usage) || usage;
@@ -841,6 +1142,26 @@ function makeStreamReader() {
       }
       if (reasoning) thought = true;
       if (choice.finish_reason) finish = String(choice.finish_reason);
+    }
+    const candidate = Array.isArray(data.candidates) ? data.candidates[0] : null;
+    if (candidate) {
+      collectToolsFrom(data, candidate, null);
+      const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
+      for (const part of parts) {
+        if (!part || typeof part !== 'object') continue;
+        const text = typeof part.text === 'string' ? part.text : '';
+        if (!text) continue;
+        if (part.thought === true) {
+          thought = true;
+        } else {
+          content += text;
+          if (content.length > 1048576) throw new Error('The provider answer exceeded the display limit.');
+        }
+      }
+      if (candidate.finishReason) {
+        const rawReason = String(candidate.finishReason).trim().toUpperCase();
+        finish = rawReason === 'MAX_TOKENS' ? 'length' : rawReason.toLowerCase();
+      }
     }
     if (data.done === true) done = true;
   }
@@ -882,8 +1203,15 @@ async function readStream(response, signal, onUpdate) {
     let whole = null;
     try { whole = JSON.parse(raw); } catch {}
     if (whole) {
-      reader.apply(whole);
-      if (Array.isArray(whole.choices) && whole.choices[0]?.message) reader.apply({ done: true });
+      if (Array.isArray(whole)) {
+        for (const item of whole) reader.apply(item);
+        reader.apply({ done: true });
+      } else {
+        reader.apply(whole);
+        if ((Array.isArray(whole.choices) && whole.choices[0]?.message) || Array.isArray(whole.candidates)) {
+          reader.apply({ done: true });
+        }
+      }
     }
     else for (const line of raw.split(/\r?\n/)) reader.parseLine(line);
     onUpdate(reader);
@@ -919,12 +1247,17 @@ async function readStream(response, signal, onUpdate) {
 
 export async function performLlmChat({ profile, key, messages, thinking, allowWebSearch, maxOutputTokens, contextWindow }, send) {
   const signal = AbortSignal.timeout(15 * 60000);
+  const startedAt = performance.now();
+  let firstTokenAt = 0;
+  let firstContentAt = 0;
   try {
     const response = await requestChat(profile, key, messages, thinking, signal, {
       allowWebSearch, maxOutputTokens, contextWindow,
     });
     let last = 0;
     const reader = await readStream(response, signal, (state) => {
+      if (!firstTokenAt && (state.content || state.thinking)) firstTokenAt = performance.now();
+      if (!firstContentAt && state.content) firstContentAt = performance.now();
       if ((!state.content && !state.thinking) || Date.now() - last < 100) return;
       last = Date.now();
       send({ type: 'update', content: state.content, thinking: state.thinking, usage: state.usage });
@@ -934,6 +1267,13 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
     if (!reader.content.trim() && !reader.thinking) {
       throw new Error('The model returned no answer text. Check the model name and try again.');
     }
+    const finishedAt = performance.now();
+    const clientTimings = {
+      promptSec: firstTokenAt > startedAt ? (firstTokenAt - startedAt) / 1000 : 0,
+      generationSec: firstTokenAt > 0 && finishedAt > firstTokenAt ? (finishedAt - firstTokenAt) / 1000 : 0,
+      contentSec: firstContentAt > 0 && finishedAt > firstContentAt ? (finishedAt - firstContentAt) / 1000 : 0,
+      totalSec: finishedAt > startedAt ? (finishedAt - startedAt) / 1000 : 0,
+    };
     send({
       type: 'done',
       content: reader.content,
@@ -941,13 +1281,14 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
       usage: reader.usage,
       rawUsage: reader.rawUsage,
       rawTimings: reader.rawTimings,
+      clientTimings,
       model: reader.model,
       serviceTier: reader.serviceTier,
       toolsInfo: reader.toolsInfo,
       finish: reader.finish,
     });
   } catch (error) {
-    throw new Error(scrubKey(error.message, key));
+    throw scrubError(error, key);
   }
 }
 

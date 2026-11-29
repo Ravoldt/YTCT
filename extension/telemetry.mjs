@@ -2,8 +2,10 @@
 // Captures canonical metrics AND dynamically discovers any extra scalar fields returned
 // by providers so unexpected telemetry (e.g. cloud tok/s, queue time, audio tokens) is never lost.
 
-import { estimatePromptCost, formatMoney } from './pricing.mjs';
-import { formatContextLabel, providerSpecFor } from './llm-config.mjs';
+import {
+  estimatePromptCost, extractCacheReadTokens, extractCacheWriteTokens, formatMoney,
+} from './pricing.mjs';
+import { formatContextLabel, isCloudManagedProvider, providerSpecFor } from './llm-config.mjs';
 
 export const DEFAULT_TELEMETRY_PINS = Object.freeze(['context', 'cost', 'web_search']);
 
@@ -16,7 +18,9 @@ const CANONICAL_LABELS = Object.freeze({
   cache_write: { label: 'Prompt cache write', shortLabel: 'Cache write' },
   output_tokens: { label: 'Output tokens', shortLabel: 'Output' },
   reasoning_tokens: { label: 'Reasoning tokens', shortLabel: 'Reasoning' },
+  total_tokens: { label: 'Total tokens', shortLabel: 'Total tok' },
   cost: { label: 'Est. prompt cost', shortLabel: 'Cost' },
+  video_cost: { label: 'Est. video cost', shortLabel: 'Video' },
   speed: { label: 'Generation speed', shortLabel: 'Speed' },
   prompt_time: { label: 'Prompt eval time', shortLabel: 'Prompt' },
   load_time: { label: 'Model load time', shortLabel: 'Load' },
@@ -85,7 +89,7 @@ function formatDynamicValue(key, value) {
 
 // Keys already represented by canonical structured items (or non-telemetry structural fields).
 const HANDLED_KEYS = new Set([
-  'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens', 'total_tokens',
+  'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens', 'response_tokens', 'total_tokens',
   'prompt_eval_count', 'eval_count', 'prompt_eval_duration', 'eval_duration', 'total_duration',
   'load_duration', 'done', 'done_reason', 'model', 'created_at', 'message', 'choices', 'id',
   'object', 'created', 'context', 'finish_reason', 'service_tier', 'system_fingerprint',
@@ -94,10 +98,20 @@ const HANDLED_KEYS = new Set([
   'prompt_tokens_details.cached_tokens', 'prompt_tokens_details.cache_write_tokens',
   'completion_tokens_details.reasoning_tokens', 'output_tokens_details.reasoning_tokens',
   'reasoning_tokens',
+  'server_tool_use.tool_search', 'server_tool_use.tool_fetch', 'server_tool_use.tool_image_search',
   'prompt_time', 'completion_time', 'total_time', 'queue_time',
   'predicted_per_second', 'tokens_per_second', 'prompt_ms', 'predicted_ms',
   'predicted_n', 'prompt_n', 'cache_n',
 ]);
+
+function manualContextHint(profile, activeCtx = 0) {
+  if (!profile || isCloudManagedProvider(profile.provider)) return '';
+  const modelMax = Math.floor(Number(profile.maxContext) || 0);
+  if (modelMax > 0 && activeCtx > 0 && activeCtx < modelMax) {
+    return `Context limit is set manually in Settings → LLM (model max: ${formatContextLabel(modelMax)}).`;
+  }
+  return 'Context limit is set manually in Settings → LLM and may be lower than this model’s full limit.';
+}
 
 export function normalizeSourcesAndTools(raw = {}) {
   const queries = [];
@@ -116,8 +130,11 @@ export function normalizeSourcesAndTools(raw = {}) {
     const url = safeWebUrl(rawUrl);
     if (!url || urlSet.has(url)) return;
     urlSet.add(url);
-    const host = hostOf(url);
-    const title = String(rawTitle || '').trim().slice(0, 140) || host || url;
+    const rawHost = hostOf(url);
+    const cleanTitle = String(rawTitle || '').trim().slice(0, 140);
+    // Gemini Google Search grounding wraps URLs in vertexaisearch redirect hosts; prefer the clean title/domain.
+    const host = rawHost === 'vertexaisearch.cloud.google.com' && cleanTitle ? cleanTitle : rawHost;
+    const title = cleanTitle || rawHost || url;
     sources.push({ url, title, host });
   };
 
@@ -156,6 +173,8 @@ export function buildTelemetryReport({
   resident = null,
   pricingEntry = null,
   allowWebSearch = false,
+  videoCost = null,
+  now = Date.now(),
 } = {}) {
   if (!response) return { model: profile?.model || '', items: [] };
 
@@ -180,8 +199,27 @@ export function buildTelemetryReport({
   }
 
   const promptTokens = Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens ?? rawMetrics.prompt_eval_count) || 0;
-  const outputTokens = Number(rawUsage.completion_tokens ?? rawUsage.output_tokens ?? rawMetrics.eval_count) || 0;
+  const billedOutputTokens = Number(rawUsage.completion_tokens ?? rawUsage.output_tokens ?? rawMetrics.eval_count) || 0;
+  const reasoningTokens = Number(
+    rawUsage.completion_tokens_details?.reasoning_tokens
+    ?? rawUsage.output_tokens_details?.reasoning_tokens
+    ?? rawUsage.reasoning_tokens
+    ?? 0,
+  ) || 0;
+  const hasExplicitResponseTokens = rawUsage.response_tokens !== undefined && rawUsage.response_tokens !== null;
+  const responseOutputTokens = hasExplicitResponseTokens
+    ? Math.max(0, Number(rawUsage.response_tokens) || 0)
+    : (billedOutputTokens > 0 && reasoningTokens > 0 && billedOutputTokens >= reasoningTokens
+      ? billedOutputTokens - reasoningTokens
+      : billedOutputTokens);
+  const reportedTotalTokens = Number(rawUsage.total_tokens) || 0;
+  const totalTokens = reportedTotalTokens > 0
+    ? reportedTotalTokens
+    : (promptTokens > 0 || billedOutputTokens > 0
+      ? promptTokens + Math.max(billedOutputTokens, responseOutputTokens + reasoningTokens)
+      : 0);
   const maxCtx = Math.floor(Number(resident?.context_length || contextWindow || 0)) || 0;
+  const ctxHint = manualContextHint(profile, maxCtx);
 
   if (maxCtx > 0 || promptTokens > 0) {
     const pct = maxCtx > 0 && promptTokens > 0 ? Math.min(100, Math.round((promptTokens / maxCtx) * 100)) : null;
@@ -195,6 +233,7 @@ export function buildTelemetryReport({
         ? `${sentStr} / ${availStr} (${pct}%)`
         : maxCtx > 0 ? availStr : sentStr,
       shortValue: maxCtx > 0 && promptTokens > 0 ? `${sentStr} / ${availStr}` : availStr,
+      ...(ctxHint ? { hint: ctxHint } : {}),
     });
   }
 
@@ -222,13 +261,7 @@ export function buildTelemetryReport({
     });
   }
 
-  const cacheRead = Number(
-    rawUsage.prompt_tokens_details?.cached_tokens
-    ?? rawUsage.cache_read_input_tokens
-    ?? rawUsage.prompt_cache_hit_tokens
-    ?? rawTimings.cache_n
-    ?? 0,
-  ) || 0;
+  const cacheRead = extractCacheReadTokens(rawUsage, rawTimings, promptTokens);
   if (cacheRead > 0) {
     const pct = promptTokens > 0 ? ` (${Math.round((cacheRead / promptTokens) * 100)}%)` : '';
     push({
@@ -241,11 +274,7 @@ export function buildTelemetryReport({
     });
   }
 
-  const cacheWrite = Number(
-    rawUsage.cache_creation_input_tokens
-    ?? rawUsage.prompt_tokens_details?.cache_write_tokens
-    ?? 0,
-  ) || 0;
+  const cacheWrite = extractCacheWriteTokens(rawUsage);
   if (cacheWrite > 0) {
     push({
       key: 'cache_write',
@@ -256,23 +285,17 @@ export function buildTelemetryReport({
     });
   }
 
-  if (outputTokens > 0) {
+  if (responseOutputTokens > 0) {
     const maxOut = Number(pricingEntry?.maxOutputTokens || profile?.maxOutputTokens || 0) || 0;
     push({
       key: 'output_tokens',
       label: 'Output tokens',
       shortLabel: 'Output',
-      value: maxOut > 0 ? `${outputTokens.toLocaleString()} / ${formatContextLabel(maxOut)} max` : outputTokens.toLocaleString(),
-      shortValue: fmtCompactTokens(outputTokens),
+      value: maxOut > 0 ? `${responseOutputTokens.toLocaleString()} / ${formatContextLabel(maxOut)} max` : responseOutputTokens.toLocaleString(),
+      shortValue: fmtCompactTokens(responseOutputTokens),
     });
   }
 
-  const reasoningTokens = Number(
-    rawUsage.completion_tokens_details?.reasoning_tokens
-    ?? rawUsage.output_tokens_details?.reasoning_tokens
-    ?? rawUsage.reasoning_tokens
-    ?? 0,
-  ) || 0;
   if (reasoningTokens > 0) {
     push({
       key: 'reasoning_tokens',
@@ -283,20 +306,50 @@ export function buildTelemetryReport({
     });
   }
 
+  if (totalTokens > 0) {
+    push({
+      key: 'total_tokens',
+      label: 'Total tokens',
+      shortLabel: 'Total tok',
+      value: totalTokens.toLocaleString(),
+      shortValue: fmtCompactTokens(totalTokens),
+    });
+  }
+
   // Tools & web search info from actual response
   const toolsData = normalizeSourcesAndTools(response.toolsInfo || {});
-  const searchCount = toolsData.queries.length || Number(rawUsage.num_sources_used) || (toolsData.webSearchUsed ? 1 : 0);
+  const serverToolUse = rawUsage.server_tool_use && typeof rawUsage.server_tool_use === 'object' ? rawUsage.server_tool_use : null;
+  const serverSearchCount = serverToolUse
+    ? (Math.floor(Number(serverToolUse.tool_search) || 0)
+      + Math.floor(Number(serverToolUse.tool_fetch) || 0)
+      + Math.floor(Number(serverToolUse.tool_image_search) || 0))
+    : 0;
+  const searchCount = Math.max(
+    toolsData.queries.length,
+    Number(rawUsage.num_sources_used) || 0,
+    serverSearchCount,
+  ) || (toolsData.webSearchUsed ? 1 : 0);
 
-  // Cloud cost estimation (only for non-local providers)
+  // Cloud cost estimation (only for non-local providers; bills response + reasoning at output rate)
+  let costEstimate = null;
   if (profile && !spec.local) {
     const costInfo = estimatePromptCost({
       profile,
-      usage: { ...rawUsage, prompt_tokens: promptTokens, completion_tokens: outputTokens },
+      usage: { ...rawUsage, prompt_tokens: promptTokens, completion_tokens: billedOutputTokens },
+      timings: rawTimings,
       webSearchCount: toolsData.webSearchUsed ? searchCount : 0,
       catalogEntry: pricingEntry,
+      serviceTier: response.serviceTier || '',
+      now,
     });
+    costEstimate = costInfo;
     if (costInfo) {
       const formatted = formatMoney(costInfo.total);
+      const videoTotal = Number(videoCost?.total) || 0;
+      const videoPrompts = Math.floor(Number(videoCost?.prompts) || 0);
+      const detail = videoPrompts > 1 && videoTotal > 0
+        ? `${costInfo.detail} · Video total ${formatMoney(videoTotal)} (${videoPrompts} prompts)`
+        : costInfo.detail;
       push({
         key: 'cost',
         label: 'Est. prompt cost',
@@ -304,35 +357,78 @@ export function buildTelemetryReport({
         value: formatted,
         shortValue: formatted,
         tone: 'accent',
-        detail: costInfo.detail,
+        detail,
       });
+      if (videoPrompts > 1 && videoTotal > 0) {
+        const vFormatted = formatMoney(videoTotal);
+        push({
+          key: 'video_cost',
+          label: 'Est. video cost',
+          shortLabel: 'Video',
+          value: `${vFormatted} (${videoPrompts} prompts)`,
+          shortValue: vFormatted,
+          tone: 'muted',
+        });
+      }
     }
   }
 
-  // Generation speed (Ollama eval_duration, llama.cpp timings, Groq completion_time, or provider tok/s)
+  const clientTimings = (response.clientTimings && typeof response.clientTimings === 'object') ? response.clientTimings : null;
+
+  // Generation speed (server-reported first, then client-measured stream rate)
   let tokPerSec = 0;
+  let speedDetail = '';
   if (rawMetrics.eval_duration > 0 && rawMetrics.eval_count > 0) {
     tokPerSec = (rawMetrics.eval_count * 1e9) / rawMetrics.eval_duration;
   } else if (Number(rawTimings.predicted_per_second) > 0) {
     tokPerSec = Number(rawTimings.predicted_per_second);
   } else if (Number(rawUsage.tokens_per_second) > 0) {
     tokPerSec = Number(rawUsage.tokens_per_second);
-  } else if (Number(rawUsage.completion_time) > 0 && outputTokens > 0) {
-    tokPerSec = outputTokens / Number(rawUsage.completion_time);
+  } else if (Number(rawUsage.completion_time) > 0 && billedOutputTokens > 0) {
+    tokPerSec = billedOutputTokens / Number(rawUsage.completion_time);
+  } else if (responseOutputTokens > 1 && Number(clientTimings?.contentSec) >= 0.05) {
+    tokPerSec = responseOutputTokens / Number(clientTimings.contentSec);
+    speedDetail = 'Measured output stream rate';
+  } else if (responseOutputTokens > 1 && Number(clientTimings?.generationSec) >= 0.05) {
+    tokPerSec = responseOutputTokens / Number(clientTimings.generationSec);
+    speedDetail = 'Measured stream rate';
+  } else if (billedOutputTokens > 1 && Number(clientTimings?.generationSec) >= 0.05) {
+    tokPerSec = billedOutputTokens / Number(clientTimings.generationSec);
+    speedDetail = 'Measured stream rate';
   }
   if (tokPerSec > 0) {
     const s = tokPerSec.toFixed(1) + ' tok/s';
-    push({ key: 'speed', label: 'Generation speed', shortLabel: 'Speed', value: s, shortValue: s, tone: 'accent' });
+    push({
+      key: 'speed',
+      label: 'Generation speed',
+      shortLabel: 'Speed',
+      value: s,
+      shortValue: s,
+      tone: 'accent',
+      ...(speedDetail ? { detail: speedDetail } : {}),
+    });
   }
 
-  // Prompt eval time (Ollama, llama.cpp, Groq, or any provider returning prompt_time)
+  // Prompt eval time (server-reported first, then client-measured time to first token)
   let promptSec = 0;
+  let promptDetail = '';
   if (rawMetrics.prompt_eval_duration > 0) promptSec = rawMetrics.prompt_eval_duration / 1e9;
   else if (Number(rawUsage.prompt_time) > 0) promptSec = Number(rawUsage.prompt_time);
   else if (Number(rawTimings.prompt_ms) > 0) promptSec = Number(rawTimings.prompt_ms) / 1000;
+  else if (Number(clientTimings?.promptSec) > 0) {
+    promptSec = Number(clientTimings.promptSec);
+    promptDetail = 'Measured time to first token';
+  }
   if (promptSec > 0) {
     const s = fmtSeconds(promptSec);
-    push({ key: 'prompt_time', label: 'Prompt eval time', shortLabel: 'Prompt', value: s, shortValue: s });
+    push({
+      key: 'prompt_time',
+      label: 'Prompt eval time',
+      shortLabel: 'Prompt',
+      value: s,
+      shortValue: s,
+      ...(promptDetail ? { detail: promptDetail } : {}),
+    });
   }
 
   // Model load duration (Ollama)
@@ -347,27 +443,47 @@ export function buildTelemetryReport({
     push({ key: 'queue_time', label: 'Queue time', shortLabel: 'Queue', value: s, shortValue: s });
   }
 
-  // Total duration (Ollama / Groq / provider total_time)
+  // Total duration (server-reported first, then client-measured end-to-end)
   let totalSec = 0;
+  let totalDetail = '';
   if (rawMetrics.total_duration > 0) totalSec = rawMetrics.total_duration / 1e9;
   else if (Number(rawUsage.total_time) > 0) totalSec = Number(rawUsage.total_time);
   else if (Number(rawTimings.predicted_ms) > 0 && Number(rawTimings.prompt_ms) >= 0) {
     totalSec = (Number(rawTimings.predicted_ms) + Number(rawTimings.prompt_ms)) / 1000;
+  } else if (Number(clientTimings?.totalSec) > 0) {
+    totalSec = Number(clientTimings.totalSec);
+    totalDetail = 'Measured end-to-end';
   }
   if (totalSec > 0) {
     const s = fmtSeconds(totalSec);
-    push({ key: 'total_time', label: 'Total time', shortLabel: 'Total', value: s, shortValue: s });
+    push({
+      key: 'total_time',
+      label: 'Total time',
+      shortLabel: 'Total',
+      value: s,
+      shortValue: s,
+      ...(totalDetail ? { detail: totalDetail } : {}),
+    });
   }
 
   // Web search / tools rows (only when used, or when search-capable provider ran with search enabled/disabled)
   if (toolsData.webSearchUsed) {
-    const qSuffix = toolsData.queries.length ? ` (${toolsData.queries.length} ${toolsData.queries.length === 1 ? 'query' : 'queries'})` : '';
+    const qSuffix = toolsData.queries.length
+      ? ` (${toolsData.queries.length} ${toolsData.queries.length === 1 ? 'query' : 'queries'})`
+      : serverSearchCount > 0
+        ? ` (${serverSearchCount} ${serverSearchCount === 1 ? 'call' : 'calls'})`
+        : '';
+    const shortVal = toolsData.queries.length
+      ? `Used · ${toolsData.queries.length}`
+      : serverSearchCount > 0
+        ? `Used · ${serverSearchCount}`
+        : 'Used';
     push({
       key: 'web_search',
       label: 'Web search',
       shortLabel: 'Search',
       value: 'Used' + qSuffix,
-      shortValue: toolsData.queries.length ? `Used · ${toolsData.queries.length}` : 'Used',
+      shortValue: shortVal,
       tone: 'accent',
     });
   } else if (spec.webSearchCapable || pricingEntry?.supportsWebSearch) {
@@ -464,7 +580,18 @@ export function buildTelemetryReport({
   };
   for (const src of extraSources) inspectExtra(src.obj, src.prefix, 0);
 
-  return { model: modelId, items, live: true };
+  return {
+    model: modelId,
+    items,
+    live: true,
+    costInfo: costEstimate,
+    promptTokens,
+    outputTokens: billedOutputTokens,
+    responseOutputTokens,
+    reasoningTokens,
+    totalTokens,
+    cacheReadTokens: cacheRead,
+  };
 }
 
 function hasPath(obj, ...paths) {
@@ -502,6 +629,7 @@ export function buildPrePromptTelemetry({
   const shortModel = modelId.includes('/') ? modelId.split('/').pop() : modelId;
   const maxCtx = Math.floor(Number(contextWindow || profile.maxContext || pricingEntry?.maxInputTokens || 0)) || 0;
   const availStr = maxCtx > 0 ? formatContextLabel(maxCtx) : '—';
+  const ctxHint = manualContextHint(profile, maxCtx);
 
   if (!tested) {
     return { model: modelId, items: [], live: false, tested: false };
@@ -540,6 +668,7 @@ export function buildPrePromptTelemetry({
       shortValue: `— / ${availStr}`,
       tone: 'muted',
       placeholder: true,
+      ...(ctxHint ? { hint: ctxHint } : {}),
     });
   }
 
@@ -547,6 +676,7 @@ export function buildPrePromptTelemetry({
     placeholder('vram');
     placeholder('input_tokens');
     placeholder('output_tokens');
+    placeholder('total_tokens');
     placeholder('speed');
     placeholder('prompt_time');
     placeholder('load_time');
@@ -576,6 +706,9 @@ export function buildPrePromptTelemetry({
     || profile.thinkingCapabilities?.supported === true) {
     placeholder('reasoning_tokens');
   }
+  if (hasPath(rawUsage, 'total_tokens', 'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens')) {
+    placeholder('total_tokens');
+  }
 
   if (!spec.local) {
     const hasRates = profile.pricingMode === 'custom'
@@ -586,14 +719,11 @@ export function buildPrePromptTelemetry({
     });
   }
 
-  if (hasPath(rawTimings, 'predicted_per_second') || hasPath(rawUsage, 'tokens_per_second', 'completion_time')) {
-    placeholder('speed');
-  }
-  if (hasPath(rawUsage, 'prompt_time') || hasPath(rawTimings, 'prompt_ms')) {
-    placeholder('prompt_time');
-  }
+  // Client-side timing guarantees speed, prompt_time, and total_time on every streamed answer.
+  placeholder('speed');
+  placeholder('prompt_time');
   if (hasPath(rawUsage, 'queue_time')) placeholder('queue_time');
-  if (hasPath(rawUsage, 'total_time') || hasPath(rawTimings, 'predicted_ms')) placeholder('total_time');
+  placeholder('total_time');
 
   if (spec.webSearchCapable || pricingEntry?.supportsWebSearch) {
     add({
@@ -658,16 +788,16 @@ export function buildPinnedPreviewItems({
   const byKey = new Map((report?.items || []).map((item) => [item.key, item]));
   const maxCtx = Math.floor(Number(contextWindow || profile.maxContext || 0)) || 0;
   const availStr = maxCtx > 0 ? formatContextLabel(maxCtx) : '—';
+  const ctxHint = manualContextHint(profile, maxCtx);
   const out = [];
   for (const key of pinList) {
     if (byKey.has(key)) {
       out.push(byKey.get(key));
       continue;
     }
-    // Skip cloud-only cost placeholder on local providers unless actually present.
-    if (key === 'cost' && spec.local) continue;
-    // If we already have a live response from this model and it didn't report this metric, don't show bogus N/A.
-    if (report?.live) continue;
+    // Never render unavailable metrics once a live response or cached Test schema exists for this profile.
+    if (report?.live || report?.tested) continue;
+    // Before Test/prompt, only show universally-applicable pre-prompt placeholders for this profile.
     if (key === 'context') {
       out.push({
         key: 'context',
@@ -677,19 +807,38 @@ export function buildPinnedPreviewItems({
         shortValue: maxCtx > 0 ? `— / ${availStr}` : '—',
         tone: 'muted',
         placeholder: true,
+        ...(ctxHint ? { hint: ctxHint } : {}),
+      });
+    } else if (key === 'cost' && !spec.local) {
+      out.push({
+        key: 'cost',
+        label: 'Est. prompt cost',
+        shortLabel: 'Cost',
+        value: '—',
+        shortValue: '—',
+        tone: 'muted',
+        placeholder: true,
+      });
+    } else if (key === 'web_search' && !spec.local && spec.webSearchCapable) {
+      const stateText = profile.allowWebSearch ? 'Ready' : 'Off';
+      out.push({
+        key: 'web_search',
+        label: 'Web search',
+        shortLabel: 'Search',
+        value: stateText,
+        shortValue: stateText,
+        tone: 'muted',
+        placeholder: true,
       });
     } else if (key === 'model' && profile.model) {
       const shortModel = profile.model.includes('/') ? profile.model.split('/').pop() : profile.model;
       out.push({ key: 'model', label: 'Model', shortLabel: 'Model', value: profile.model, shortValue: shortModel });
-    } else {
-      const meta = CANONICAL_LABELS[key] || {
-        label: humanizeKey(key.replace(/^extra:/, '')),
-        shortLabel: humanizeKey(key.replace(/^extra:/, '')),
-      };
+    } else if (key === 'prompt_time' || key === 'total_time' || key === 'speed') {
+      const meta = CANONICAL_LABELS[key];
       out.push({
         key,
         label: meta.label,
-        shortLabel: meta.shortLabel.length > 16 ? meta.shortLabel.slice(0, 15) + '…' : meta.shortLabel,
+        shortLabel: meta.shortLabel,
         value: '—',
         shortValue: '—',
         tone: 'muted',

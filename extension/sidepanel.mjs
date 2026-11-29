@@ -9,13 +9,14 @@ import {
 // Provider presets and model discovery adapted from Cline (Apache-2.0).
 // See licenses/LICENSE-CLINE.txt and THIRD_PARTY_NOTICES.md for attribution and changes.
 import {
-  PROVIDER_GROUPS, PROVIDERS, activeProfile, assistantLabel, defaultLlmConfig, defaultProfile,
-  canonicalEndpoint, contextSteps, effectiveContextWindow, endpointUrl, formatContextLabel,
-  isCloudManagedProvider, isLoopback, maskKey, modelApprovalKey, originPattern, profileDestination,
-  providerOrigin, providerSpec, resolveModelCapabilities,
+  DEFAULT_LOCAL_IDLE_SECONDS, PROVIDER_GROUPS, PROVIDERS, activeProfile, assistantLabel,
+  defaultLlmConfig, defaultProfile, canonicalEndpoint, contextSteps, effectiveContextWindow,
+  endpointUrl, formatContextLabel, isCloudManagedProvider, isLoopback, maskKey, modelApprovalKey,
+  originPattern, profileDestination, providerOrigin, providerSpec, resolveModelCapabilities,
 } from './llm-config.mjs';
 import {
-  PRICING_TTL_MS, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
+  PRICING_TTL_MS, formatMoney, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
+  spendRecordKey, timeOfDayPricingFor,
 } from './pricing.mjs';
 import {
   DEFAULT_TELEMETRY_PINS, buildPinnedPreviewItems, buildPrePromptTelemetry, buildTelemetryReport,
@@ -45,6 +46,7 @@ let modelPort;
 let state;
 let job;
 let leaseRequested = false;
+let leasedDestination = '';
 let releasePending = Promise.resolve();
 let mode = 'search';
 let askExpanded = false;
@@ -82,6 +84,9 @@ let llm = defaultLlmConfig();
 let llmEditingId = null;
 let llmNewDraft = null;
 let llmDirty = false;
+let llmSavedSnapshot = '';
+let llmLabelCustom = false;
+let llmRenaming = false;
 let llmKeyClear = false;
 let llmProviderChanged = false;
 let llmTesting = false;
@@ -96,12 +101,15 @@ let llmLocalFetchSeq = 0;
 let llmModelDebounce = null;
 let llmPricingSeq = 0;
 let llmPricingInfo = null;
+let llmSpend = {};
 let telemetryDrawerOpen = false;
-let telemetryPins = new Set(DEFAULT_TELEMETRY_PINS);
+let telemetryPinsByProfile = {};
 let telemetryCache = {};
 let telemetryTesting = false;
 let telemetryTestError = '';
 let activePricingCache = { key: '', entry: null };
+let videoCost = { key: '', total: 0, prompts: 0 };
+let confirmedPartialKey = '';
 let lastTelemetry = { model: '', items: [], live: false, tested: false };
 let newCommentsCount = 0;
 let countPollTimer = null;
@@ -125,6 +133,7 @@ function setLlmConfig(next) {
   llm = next;
   if (destinationOf(activeLlm()) === before) return;
   if (job || history.length || leaseRequested) clearChat();
+  resetVideoCost();
   clearTelemetry();
 }
 
@@ -145,6 +154,7 @@ const actions = {
 function notice(text) {
   byId('notice').textContent = text || '';
   byId('notice').hidden = !text;
+  clampAskPanel();
 }
 
 function applyAssistantName() {
@@ -160,7 +170,9 @@ function applyAssistantName() {
   askInput.placeholder = placeholder;
   askInput.setAttribute('aria-label', placeholder);
   if (mode === 'ai' && !job) {
-    byId('ai-status').textContent = activeLlm() ? 'Ready' : 'Configure an LLM in Settings → LLM';
+    byId('ai-status').textContent = !activeLlm()
+      ? 'Configure an LLM in Settings → LLM'
+      : (state?.progress?.running && !state?.entry ? 'Collecting comments…' : 'Ready');
   }
 }
 
@@ -208,6 +220,7 @@ function tab(action, payload = {}) {
 function release() {
   if (!leaseRequested) return releasePending;
   leaseRequested = false;
+  leasedDestination = '';
   releasePending = worker('model-release').catch((error) => {
     if (!closing) notice('Local model cleanup will retry. ' + error.message);
   });
@@ -227,8 +240,11 @@ function clearChat() {
   historyDestination = '';
   historyHasTranscript = false;
   chat.replaceChildren();
+  resetVideoCost();
   clearTelemetry();
-  byId('ai-status').textContent = activeLlm() ? 'Ready' : 'Configure an LLM in Settings → LLM';
+  byId('ai-status').textContent = !activeLlm()
+    ? 'Configure an LLM in Settings → LLM'
+    : (state?.progress?.running && !state?.entry ? 'Collecting comments…' : 'Ready');
   chrome.storage.session.remove('chat:' + tabId).catch(() => { });
   updateComposer();
 }
@@ -249,6 +265,7 @@ function resizeTextarea(el) {
 function resizeAskInput() {
   if (askExpanded || mode !== 'ai') return;
   resizeTextarea(askInput);
+  clampAskPanel();
 }
 
 function resizeSearchInput() {
@@ -957,7 +974,7 @@ function setMode(next) {
     renderTelemetry();
     chat.scrollTop = chat.scrollHeight;
     resizeAskInput();
-    requestAnimationFrame(resizeAskInput);
+    requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); });
   } else {
     stopAsking();
     resizeSearchInput();
@@ -1051,6 +1068,8 @@ function resetView(info) {
   historyHasTranscript = false;
   chat.replaceChildren();
   telemetryDrawerOpen = false;
+  confirmedPartialKey = '';
+  videoCost = { key: info?.key || '', total: 0, prompts: 0 };
   clearTelemetry();
   notice('');
   viewer.reset(info?.key || '');
@@ -1121,6 +1140,11 @@ function updatePageHeader() {
   } else {
     statusEl.textContent = progress.status === 'error' && progress.reason ? progress.reason : 'Not collected yet';
     statusEl.removeAttribute('title');
+  }
+  if (mode === 'ai' && !job) {
+    byId('ai-status').textContent = !activeLlm()
+      ? 'Configure an LLM in Settings → LLM'
+      : (progress.running && !state?.entry ? 'Collecting comments…' : 'Ready');
   }
 }
 
@@ -1266,7 +1290,18 @@ function connectModel() {
 // ------------------------------------------------------------------ telemetry drawer & pinned strip
 function telemetryKeyOf(profile) {
   if (!profile) return '';
+  if (profile.id) {
+    try { return profileDestination(profile); } catch {}
+  }
   try { return modelApprovalKey(profile); } catch { return ''; }
+}
+
+function activeTelemetryPins(profile = activeLlm()) {
+  if (!profile?.id) return new Set();
+  const stored = Object.hasOwn(telemetryPinsByProfile, profile.id)
+    ? telemetryPinsByProfile[profile.id]
+    : DEFAULT_TELEMETRY_PINS;
+  return new Set(Array.isArray(stored) ? stored : DEFAULT_TELEMETRY_PINS);
 }
 
 function activePricingEntryFor(profile) {
@@ -1287,7 +1322,9 @@ function syncPrePromptTelemetry() {
     return;
   }
   const key = telemetryKeyOf(profile);
-  const cachedProbe = key ? telemetryCache[key] || null : null;
+  let fallbackKey = '';
+  try { fallbackKey = modelApprovalKey(profile); } catch {}
+  const cachedProbe = (key && telemetryCache[key]) || (fallbackKey && telemetryCache[fallbackKey]) || null;
   lastTelemetry = buildPrePromptTelemetry({
     profile,
     contextWindow: effectiveContextWindow(profile, settings.contextWindow),
@@ -1299,15 +1336,18 @@ function syncPrePromptTelemetry() {
 
 async function loadTelemetryPins() {
   try {
-    const pins = await worker('telemetry-pins', { action: 'get' });
-    telemetryPins = new Set(Array.isArray(pins) ? pins : DEFAULT_TELEMETRY_PINS);
+    const map = await worker('telemetry-pins', { action: 'getAll' });
+    telemetryPinsByProfile = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
     renderTelemetry();
   } catch {}
 }
 
-async function saveTelemetryPins() {
+async function saveTelemetryPins(pinsSet, profile = activeLlm()) {
+  if (!profile?.id) return;
+  const pins = [...pinsSet];
+  telemetryPinsByProfile = { ...telemetryPinsByProfile, [profile.id]: pins };
   try {
-    await worker('telemetry-pins', { action: 'set', pins: [...telemetryPins] });
+    await worker('telemetry-pins', { action: 'set', profileId: profile.id, pins });
   } catch {}
 }
 
@@ -1333,6 +1373,42 @@ async function saveTelemetryProbe(profile, probe) {
   }
 }
 
+function resetVideoCost() {
+  videoCost = { key: state?.key || '', total: 0, prompts: 0 };
+}
+
+async function loadLlmSpend() {
+  try {
+    const res = await worker('llm-spend', { action: 'get' });
+    llmSpend = res && typeof res === 'object' && !Array.isArray(res) ? res : {};
+    if (dialog.open && settingsTab === 'llm') renderSpendUi();
+  } catch {}
+}
+
+async function recordLlmSpend(profile, report) {
+  const cost = Number(report?.costInfo?.total) || 0;
+  if (!profile || providerSpec(profile.provider).local || cost <= 0) return;
+  const key = spendRecordKey(profile);
+  try {
+    const updated = await worker('llm-spend', {
+      action: 'record',
+      key,
+      profileId: profile.id || '',
+      provider: profile.provider || '',
+      model: profile.model || '',
+      label: profile.label || profile.model || '',
+      cost,
+      inputTokens: report.promptTokens || 0,
+      cachedTokens: report.cacheReadTokens || 0,
+      outputTokens: report.outputTokens || 0,
+    });
+    if (updated && typeof updated === 'object') {
+      llmSpend = updated;
+      if (dialog.open && settingsTab === 'llm') renderSpendUi();
+    }
+  } catch {}
+}
+
 async function loadApprovedModels() {
   try {
     const list = await worker('llm-approvals', { action: 'list' });
@@ -1356,12 +1432,20 @@ async function testActiveModelTelemetry() {
     renderTelemetry();
     return;
   }
+  const spec = providerSpec(profile.provider);
+  const loadsLocalChat = spec.local && profile.provider !== 'ollama';
   telemetryTesting = true;
   telemetryTestError = '';
   renderTelemetry();
   try {
+    if (loadsLocalChat) {
+      const destination = profileDestination(profile);
+      leaseRequested = true;
+      leasedDestination = destination;
+      await worker('model-acquire', { profileId: profile.id, destination }).catch(() => {});
+    }
     const result = await worker('llm-test', { profileId: profile.id });
-    if (!providerSpec(profile.provider).local) {
+    if (!spec.local) {
       try {
         const pr = await worker('pricing-lookup', {
           provider: profile.provider,
@@ -1378,8 +1462,30 @@ async function testActiveModelTelemetry() {
     telemetryTestError = error.message || 'Connection test failed.';
   } finally {
     telemetryTesting = false;
+    if (loadsLocalChat) {
+      if (mode !== 'ai') {
+        const destination = profileDestination(profile);
+        worker('model-acquire', { profileId: profile.id, destination })
+          .then(() => worker('model-release'))
+          .catch(() => {});
+        leaseRequested = false;
+        leasedDestination = '';
+      } else if (leaseRequested) {
+        worker('model-idle').catch(() => {});
+      }
+    }
     renderTelemetry();
   }
+}
+
+function makeTelemetryHint(text) {
+  const badge = document.createElement('span');
+  badge.className = 'telemetry-hint-icon';
+  badge.textContent = '?';
+  badge.title = text;
+  badge.setAttribute('aria-label', text);
+  badge.addEventListener('click', (event) => event.stopPropagation());
+  return badge;
 }
 
 function makeExternalIcon() {
@@ -1484,8 +1590,9 @@ function renderTelemetry() {
         list.append(err);
       }
     }
+    const activePins = activeTelemetryPins(profile);
     for (const item of items) {
-      const isPinned = telemetryPins.has(item.key);
+      const isPinned = activePins.has(item.key);
       const wrap = document.createElement('div');
       wrap.className = 'telemetry-row-wrap';
 
@@ -1499,21 +1606,26 @@ function renderTelemetry() {
       sw.className = 'pin-switch';
       sw.setAttribute('aria-hidden', 'true');
 
+      const lblWrap = document.createElement('span');
+      lblWrap.className = 'telemetry-row-label-wrap';
       const lbl = document.createElement('span');
       lbl.className = 'telemetry-row-label';
       lbl.textContent = item.label;
+      lblWrap.append(lbl);
+      if (item.hint) lblWrap.append(makeTelemetryHint(item.hint));
 
       const val = document.createElement('span');
       val.className = 'telemetry-row-value' + (item.tone ? ' ' + item.tone : '');
       val.textContent = item.value;
-      val.title = item.value;
+      val.title = item.hint ? item.value + ' — ' + item.hint : item.value;
 
-      btn.append(sw, lbl, val);
+      btn.append(sw, lblWrap, val);
       btn.addEventListener('click', () => {
-        if (telemetryPins.has(item.key)) telemetryPins.delete(item.key);
-        else telemetryPins.add(item.key);
+        const nextPins = activeTelemetryPins(profile);
+        if (nextPins.has(item.key)) nextPins.delete(item.key);
+        else nextPins.add(item.key);
+        saveTelemetryPins(nextPins, profile);
         renderTelemetry();
-        saveTelemetryPins();
       });
       wrap.append(btn);
 
@@ -1562,9 +1674,10 @@ function renderTelemetry() {
     }
   }
 
-  // Pinned Telemetry Strip (always shown when >= 1 item is pinned and an LLM is active)
+  // Pinned Telemetry Strip (per-profile pins; never renders unavailable items)
+  const profilePins = activeTelemetryPins(profile);
   const visiblePinned = buildPinnedPreviewItems({
-    pins: telemetryPins,
+    pins: profilePins,
     report: lastTelemetry,
     profile,
     contextWindow: profile ? effectiveContextWindow(profile, settings.contextWindow) : 0,
@@ -1586,14 +1699,21 @@ function renderTelemetry() {
     for (const item of scalarPinned) {
       const cell = document.createElement('div');
       cell.className = 'telemetry-pinned-item';
+      const lWrap = document.createElement('span');
+      lWrap.className = 'telemetry-pinned-label-wrap';
       const l = document.createElement('span');
       l.className = 'telemetry-pinned-label';
       l.textContent = item.shortLabel;
+      lWrap.append(l);
+      if (item.hint) lWrap.append(makeTelemetryHint(item.hint));
       const v = document.createElement('span');
       v.className = 'telemetry-pinned-val' + (item.tone ? ' ' + item.tone : '');
       v.textContent = item.shortValue;
-      v.title = item.detail ? item.value + ' — ' + item.detail : item.value;
-      cell.append(l, v);
+      const tipParts = [item.value];
+      if (item.detail) tipParts.push(item.detail);
+      if (item.hint) tipParts.push(item.hint);
+      v.title = tipParts.join(' — ');
+      cell.append(lWrap, v);
       grid.append(cell);
     }
     if (sourcesMetric) {
@@ -1631,18 +1751,41 @@ function renderTelemetry() {
   telemetryToggleBtn.hidden = mode !== 'ai';
   telemetryToggleBtn.setAttribute('aria-expanded', String(telemetryDrawerOpen));
   telemetryDrawer.hidden = !telemetryDrawerOpen || mode !== 'ai';
-  byId('unpin-telemetry').disabled = telemetryPins.size === 0;
+  byId('unpin-telemetry').disabled = profilePins.size === 0;
+  clampAskPanel();
 }
 
-function updateTelemetryFromResponse({ profile, response, contextWindow, resident = null, pricingEntry = null }) {
-  lastTelemetry = buildTelemetryReport({
+function updateTelemetryFromResponse({
+  profile, response, contextWindow, resident = null, pricingEntry = null, recordSpend = true,
+}) {
+  let report = buildTelemetryReport({
     profile,
     response,
     contextWindow,
     resident,
     pricingEntry,
     allowWebSearch: profile?.allowWebSearch === true,
+    videoCost: recordSpend ? null : videoCost,
   });
+  if (recordSpend && profile && !providerSpec(profile.provider).local && report.costInfo?.total > 0) {
+    const currentKey = state?.key || '';
+    if (videoCost.key !== currentKey) videoCost = { key: currentKey, total: 0, prompts: 0 };
+    videoCost.total = Number((videoCost.total + report.costInfo.total).toFixed(8));
+    videoCost.prompts += 1;
+    if (videoCost.prompts > 1) {
+      report = buildTelemetryReport({
+        profile,
+        response,
+        contextWindow,
+        resident,
+        pricingEntry,
+        allowWebSearch: profile?.allowWebSearch === true,
+        videoCost,
+      });
+    }
+    recordLlmSpend(profile, report);
+  }
+  lastTelemetry = report;
   renderTelemetry();
   if (profile && response) {
     const probe = profile.provider === 'ollama'
@@ -1661,6 +1804,32 @@ function updateTelemetryFromResponse({ profile, response, contextWindow, residen
       };
     saveTelemetryProbe(profile, probe);
   }
+}
+
+async function confirmIncompleteCollection(current, signal) {
+  const snap = current?.entry?.snapshot;
+  const loaded = current?.entry ? YTCT.commentsFromExport(current.entry).length : 0;
+  const reported = Number(snap?.reportedCount) || 0;
+  if (current?.progress?.running) {
+    const soFar = Math.max(loaded, Number(current.progress.count) || 0);
+    const text = 'Comments are still being collected (' + soFar.toLocaleString()
+      + ' collected so far). Wait for collection to finish, or send now using only the currently loaded comments?';
+    return confirmAction(text, 'Send anyway', signal);
+  }
+  if (snap?.collection?.status === 'partial' || snap?.collection?.limitReached) {
+    const partialKey = (current.pageId || '') + ':' + (snap?.exportedAt || '');
+    if (confirmedPartialKey === partialKey) return true;
+    const countNote = reported > loaded
+      ? loaded.toLocaleString() + ' of ~' + reported.toLocaleString()
+      : loaded.toLocaleString();
+    const reason = snap?.collection?.limitReached ? 'size limit reached' : 'collection didn’t finish';
+    const text = 'Comments aren’t all collected yet (' + countNote + ' loaded; ' + reason
+      + '). Send your question anyway?';
+    if (!await confirmAction(text, 'Send anyway', signal)) return false;
+    confirmedPartialKey = partialKey;
+    return true;
+  }
+  return true;
 }
 
 function confirmAction(text, label, signal) {
@@ -1782,6 +1951,8 @@ async function ask(question) {
     if (!await hasHostAccess(profile.endpoint)) throw new Error('Allow network access for this endpoint in Settings → LLM.');
     signal.throwIfAborted();
     const includeTranscript = options.shareTranscript && current.key.startsWith('video:');
+    if (!await confirmIncompleteCollection(current, signal)) return;
+    signal.throwIfAborted();
     if (!await confirmSharing(profile, includeTranscript, signal)) return;
     signal.throwIfAborted();
     if (historyDestination !== destination || historyHasTranscript !== includeTranscript) {
@@ -1809,15 +1980,19 @@ async function ask(question) {
     const contextWindow = effectiveContextWindow(profile, options.contextWindow);
     const maxOutputTokens = Math.max(Number(profile.maxOutputTokens) || 0, Number(pricingEntry?.maxOutputTokens) || 0);
     let acquired = { resident: null };
-    if (profile.provider === 'ollama') {
-      status('Checking Ollama…');
+    if (isLocalProvider) {
+      status(profile.provider === 'ollama' ? 'Checking Ollama…' : 'Connecting to ' + (PROVIDERS[profile.provider]?.label || profile.provider) + '…');
       leaseRequested = true;
+      leasedDestination = destination;
       acquired = await worker('model-acquire', { profileId: profile.id, destination });
       signal.throwIfAborted();
-      status(acquired.resident ? 'Waiting for Ollama…' : 'Loading ' + profile.model + '…');
+      if (profile.provider === 'ollama') {
+        status(acquired.resident ? 'Waiting for Ollama…' : 'Loading ' + profile.model + '…');
+      }
     } else {
       if (leaseRequested) await release();
       leaseRequested = false;
+      leasedDestination = '';
       status('Connecting to ' + (PROVIDERS[profile.provider]?.label || profile.provider) + '…');
     }
     const entry = current.entry;
@@ -1869,7 +2044,7 @@ async function ask(question) {
         links = update.links;
         status('Writing answer…');
         if (timer === undefined) timer = setTimeout(display, 75);
-      }, signal, { model: profile.model, thinking })
+      }, signal, { model: profile.model, thinking, idleUnloadSeconds: profile.idleUnloadSeconds })
       : await askRemote(session, history, question, options, profile, (update) => {
         if (!isCurrent()) return;
         if (update.status) status(update.status);
@@ -1929,6 +2104,7 @@ async function ask(question) {
           contextWindow,
           resident: model,
           pricingEntry: null,
+          recordSpend: false,
         });
       }
     }
@@ -1944,8 +2120,12 @@ async function ask(question) {
     clearTimeout(timer);
     if (job === task) {
       job = null;
+      if (leaseRequested && !signal.aborted && mode === 'ai' && providerSpec(profile?.provider).local) {
+        worker('model-idle').catch(() => {});
+      }
       if (!success && !askInput.value && mode === 'ai') {
         askInput.value = question;
+        questionDraft = question;
         resizeAskInput();
       }
       updateComposer();
@@ -2078,9 +2258,10 @@ async function showSettings() {
     config.elements.namedItem('stackWindow').disabled = !settings.stackComments;
     byId('settings-error').hidden = true;
     await loadLlmConfig();
+    await loadLlmSpend();
     llmEditingId = activeLlm()?.id || null;
     llmNewDraft = null;
-    llmDirty = false;
+    setLlmDirty(false);
     llmKeyClear = false;
     clearLlmKeyReveal();
     setLlmStatus('');
@@ -2151,19 +2332,89 @@ function setSettingsTab(name) {
 
 function profileOptionLabel(profile) {
   const spec = PROVIDERS[profile.provider] || { label: profile.provider };
-  return profile.label + ' — ' + spec.label + ' · ' + (profile.model || 'no model')
-    + (profile.hasKey ? ' · ' + maskKey(profile.keyHint) : '');
+  return (profile.label || '').trim() || (profile.model || '').trim() || spec.label;
+}
+
+function renderProfileNameControl() {
+  const select = byId('llm-profile-select');
+  const input = byId('llm-label');
+  const btn = byId('llm-rename-btn');
+  const icon = byId('llm-rename-icon');
+  const lbl = byId('llm-profile-label');
+  const editingText = !llmEditingId || llmRenaming;
+  select.hidden = editingText;
+  input.hidden = !editingText;
+  lbl.htmlFor = editingText ? 'llm-label' : 'llm-profile-select';
+  if (!llmEditingId) {
+    btn.hidden = llm.profiles.length === 0;
+    btn.title = 'Back to saved profiles';
+    btn.setAttribute('aria-label', 'Back to saved profiles');
+    icon.setAttribute('d', 'm6 9 6 6 6-6');
+  } else if (llmRenaming) {
+    btn.hidden = false;
+    btn.title = 'Done renaming';
+    btn.setAttribute('aria-label', 'Done renaming');
+    icon.setAttribute('d', 'M20 6 9 17l-5-5');
+  } else {
+    btn.hidden = false;
+    btn.title = 'Rename profile';
+    btn.setAttribute('aria-label', 'Rename profile');
+    icon.setAttribute('d', 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z');
+  }
+}
+
+function formDirtyKey(values) {
+  return JSON.stringify({
+    label: values.label,
+    provider: values.provider,
+    endpoint: values.endpoint,
+    model: values.model,
+    thinking: values.thinking,
+    contextWindow: values.contextWindow,
+    idleUnloadSeconds: values.idleUnloadSeconds,
+    allowWebSearch: values.allowWebSearch,
+    pricingMode: values.pricingMode,
+    pricing: values.pricing,
+  });
+}
+
+function setLlmDirty(dirty) {
+  llmDirty = !!dirty;
+  byId('llm-save')?.classList.toggle('primary', llmDirty);
+}
+
+function syncLlmDirty() {
+  const values = readLlmForm();
+  if (!llmEditingId) {
+    setLlmDirty(!!(values.model || values.endpoint || values.label || values.key.trim()));
+    return;
+  }
+  const changed = llmKeyClear || !!values.key.trim() || formDirtyKey(values) !== llmSavedSnapshot;
+  setLlmDirty(changed);
+}
+
+function syncDefaultProfileLabel(model) {
+  const labelInput = byId('llm-label');
+  const cleanModel = String(model || '').trim();
+  labelInput.placeholder = cleanModel || 'Model name';
+  if (!llmLabelCustom) {
+    labelInput.value = cleanModel;
+    if (llmEditingId && !llmRenaming) fillLlmSelect();
+  }
 }
 
 function fillLlmSelect() {
   const select = byId('llm-profile-select');
   const options = [new Option('New profile…', '')];
+  const pendingLabel = llmEditingId && llmDirty ? byId('llm-label').value.trim() : '';
   for (const profile of [...llm.profiles].sort((a, b) => b.lastUsedAt - a.lastUsedAt)) {
-    options.push(new Option(profileOptionLabel(profile), profile.id));
+    const text = profile.id === llmEditingId && pendingLabel ? pendingLabel : profileOptionLabel(profile);
+    options.push(new Option(text, profile.id));
   }
   select.replaceChildren(...options);
   select.value = llmEditingId || '';
   byId('llm-delete').disabled = !llmEditingId;
+  renderProfileNameControl();
 }
 
 function populateProviderSelect() {
@@ -2296,7 +2547,7 @@ function renderContextControls(provider, caps, preferredValue = null) {
     span.addEventListener('click', () => {
       slider.value = String(index);
       input.value = String(step);
-      llmDirty = true;
+      syncLlmDirty();
     });
     return span;
   }));
@@ -2305,6 +2556,67 @@ function renderContextControls(provider, caps, preferredValue = null) {
   if (maxOut) parts.push('Max output: ' + formatContextLabel(maxOut));
   hint.textContent = parts.join(' · ');
   hint.hidden = !hint.textContent;
+}
+
+function renderSpendUi(provider = byId('llm-provider').value || 'cloud') {
+  const spec = providerSpec(provider);
+  const box = byId('llm-spend-box');
+  if (!box) return;
+  box.hidden = spec.local;
+  if (spec.local) return;
+  const model = byId('llm-model').value.trim();
+  const key = spendRecordKey({ id: llmEditingId || '', provider, model });
+  const current = Object.hasOwn(llmSpend, key) ? llmSpend[key] : null;
+  const curEl = byId('llm-spend-current');
+  curEl.replaceChildren();
+  const addRow = (label, value) => {
+    const row = document.createElement('div');
+    const k = document.createElement('span'); k.textContent = label;
+    const v = document.createElement('strong'); v.textContent = value;
+    row.append(k, v);
+    curEl.append(row);
+  };
+  const curTotal = Number(current?.totalCost) || 0;
+  const curPrompts = Math.floor(Number(current?.promptCount) || 0);
+  addRow('This model', formatMoney(curTotal));
+  addRow('Prompts', curPrompts.toLocaleString());
+  if (current?.inputTokens > 0 && current?.cachedTokens > 0) {
+    addRow('Avg cache hit', Math.round((current.cachedTokens / current.inputTokens) * 100) + '%');
+  }
+  byId('llm-spend-reset').disabled = !current || curTotal <= 0;
+
+  const allEntries = Object.entries(llmSpend)
+    .filter(([, rec]) => Number(rec?.totalCost) > 0)
+    .sort(([, a], [, b]) => (Number(b?.totalCost) || 0) - (Number(a?.totalCost) || 0));
+  const wrap = byId('llm-spend-all-wrap');
+  const list = byId('llm-spend-all-list');
+  list.replaceChildren();
+  if (!allEntries.length || (allEntries.length === 1 && allEntries[0][0] === key)) {
+    wrap.hidden = true;
+    wrap.open = false;
+  } else {
+    wrap.hidden = false;
+    const grandTotal = allEntries.reduce((sum, [, rec]) => sum + (Number(rec.totalCost) || 0), 0);
+    byId('llm-spend-all-summary').textContent = 'All models (' + allEntries.length + ') · ' + formatMoney(grandTotal);
+    for (const [, rec] of allEntries) {
+      const row = document.createElement('div');
+      row.className = 'spend-row';
+      const name = document.createElement('span');
+      name.className = 'spend-row-name';
+      const provLabel = PROVIDERS[rec.provider]?.label || rec.provider || '';
+      const displayName = rec.label && rec.label !== rec.model
+        ? rec.label + ' (' + rec.model + ')'
+        : (rec.model || rec.label || 'Unknown') + (provLabel ? ' · ' + provLabel : '');
+      name.textContent = displayName;
+      name.title = displayName;
+      const val = document.createElement('span');
+      val.className = 'spend-row-val';
+      const count = Math.floor(Number(rec.promptCount) || 0);
+      val.textContent = formatMoney(rec.totalCost) + (count ? ' (' + count + ')' : '');
+      row.append(name, val);
+      list.append(row);
+    }
+  }
 }
 
 function renderPricingUi(provider = byId('llm-provider').value || 'cloud', info = llmPricingInfo) {
@@ -2322,17 +2634,21 @@ function renderPricingUi(provider = byId('llm-provider').value || 'cloud', info 
   const entry = info?.entry || null;
   if (!entry) {
     badge.textContent = info?.loading ? 'Syncing…' : (info?.error ? 'Unavailable' : 'No catalog entry');
+    renderSpendUi(provider);
     return;
   }
   const sourceName = entry.source === 'openrouter' ? 'OpenRouter'
     : entry.source === 'snapshot' ? 'Snapshot'
       : 'LiteLLM';
   badge.textContent = sourceName + ' · ' + formatRefreshAge(entry.fetchedAt || info?.fetchedAt);
+  const schedule = timeOfDayPricingFor({ provider, endpoint: byId('llm-endpoint').value.trim() });
+  const mult = schedule?.multiplier || 1;
   for (const [label, val] of [
-    ['Input', formatRatePerMillion(entry.inputPerToken)],
-    ['Output', formatRatePerMillion(entry.outputPerToken)],
-    ['Cache hit', formatRatePerMillion(entry.cacheReadPerToken)],
+    ['Input', formatRatePerMillion(entry.inputPerToken * mult)],
+    ['Output', formatRatePerMillion(entry.outputPerToken * mult)],
+    ['Cache hit', formatRatePerMillion(entry.cacheReadPerToken * mult)],
     ['Web search', formatRatePerThousand(entry.webSearchPerQuery)],
+    ...(schedule ? [['Rate window', schedule.label]] : []),
   ]) {
     if (!val) continue;
     const row = document.createElement('div');
@@ -2344,6 +2660,7 @@ function renderPricingUi(provider = byId('llm-provider').value || 'cloud', info 
   if (!summary.children.length) {
     badge.textContent = sourceName + ' · no rates';
   }
+  renderSpendUi(provider);
 }
 
 async function refreshPricingForForm({ force = false } = {}) {
@@ -2401,6 +2718,9 @@ function renderToolsUi(provider = byId('llm-provider').value || 'cloud') {
   } else if (provider === 'perplexity') {
     hint.textContent = 'Off sends disable_search: true.';
     hint.hidden = false;
+  } else if (provider === 'deepseek') {
+    hint.textContent = 'Declares DeepSeek web search & URL reader tools when enabled.';
+    hint.hidden = false;
   } else {
     hint.textContent = '';
     hint.hidden = true;
@@ -2455,7 +2775,11 @@ async function autoPopulateLocalModels(provider = byId('llm-provider').value) {
     if (seq !== llmLocalFetchSeq || byId('llm-provider').value !== provider) return;
     const models = applyModels(result.models, result.provider || provider, result.modelMeta);
     const modelInput = byId('llm-model');
-    if (!modelInput.value.trim() && models.length) modelInput.value = models[0];
+    if (!modelInput.value.trim() && models.length) {
+      modelInput.value = models[0];
+      syncDefaultProfileLabel(models[0]);
+      syncLlmDirty();
+    }
     if (!noteModelChoice(models)) {
       setModelStatus(models.length
         ? 'Found ' + models.length + ' local model' + (models.length === 1 ? '' : 's') + '.'
@@ -2541,6 +2865,8 @@ function updateLlmProviderUi() {
   byId('llm-model').placeholder = spec.defaultModel || 'model-id';
   renderToolsUi(provider);
   renderPricingUi(provider, llmPricingInfo);
+  const idleWrap = byId('llm-idle-wrap');
+  if (idleWrap) idleWrap.hidden = !spec.local;
   byId('llm-key').placeholder = spec.keyRequired ? 'API key' : 'Optional API key';
   if (provider === 'ollama') endpoint.value = spec.defaultEndpoint;
   byId('llm-provider-hint').textContent = spec.help || '';
@@ -2563,20 +2889,31 @@ function fillLlmForm(profile, isNew = false) {
   const draft = profile || defaultProfile('cloud');
   const provider = PROVIDERS[draft.provider] ? draft.provider : 'cloud';
   const spec = providerSpec(provider);
+  const modelVal = draft.model || '';
+  llmRenaming = false;
+  llmLabelCustom = !isNew && !!draft.label && draft.label !== modelVal && draft.label !== spec.label;
   byId('llm-form-title').textContent = isNew ? 'New profile' : 'Profile details';
-  byId('llm-label').value = isNew ? '' : (draft.label || '');
+  byId('llm-label').value = isNew ? modelVal : (draft.label || modelVal || '');
+  byId('llm-label').placeholder = modelVal || 'Model name';
+  renderProfileNameControl();
   byId('llm-provider').value = provider;
   byId('llm-endpoint').value = draft.endpoint || spec.defaultEndpoint;
-  byId('llm-model').value = draft.model || '';
+  byId('llm-model').value = modelVal;
+  const idleSelect = byId('llm-idle-unload');
+  if (idleSelect) {
+    const idleVal = spec.local
+      ? String(draft.idleUnloadSeconds ?? DEFAULT_LOCAL_IDLE_SECONDS)
+      : String(DEFAULT_LOCAL_IDLE_SECONDS);
+    idleSelect.value = [...idleSelect.options].some((opt) => opt.value === idleVal)
+      ? idleVal
+      : String(DEFAULT_LOCAL_IDLE_SECONDS);
+  }
   byId('llm-allow-web-search').checked = !!draft.allowWebSearch;
   byId('llm-pricing-mode').value = draft.pricingMode === 'custom' ? 'custom' : 'auto';
   byId('llm-input-price').value = draft.pricing?.input ?? 0;
   byId('llm-output-price').value = draft.pricing?.output ?? 0;
   byId('llm-cache-read-price').value = draft.pricing?.cacheRead ?? 0;
   byId('llm-web-search-price').value = draft.pricing?.webSearch ?? 0;
-  byId('llm-assistant-name').value = draft.name || '';
-  const derived = assistantLabel({ version: 1, activeProfileId: draft.id, profiles: [{ ...draft, name: '' }] });
-  byId('llm-assistant-name').placeholder = derived || 'LLM';
   byId('llm-key').value = '';
   llmKeyClear = false;
   llmProviderChanged = false;
@@ -2603,7 +2940,7 @@ function fillLlmForm(profile, isNew = false) {
       thinking: draft.thinkingCapabilities || null,
     },
   });
-  if (!spec.local && (draft.model || '').trim()) {
+  if (!spec.local && modelVal.trim()) {
     refreshPricingForForm({ force: false });
   }
   const endpoint = byId('llm-endpoint').value;
@@ -2617,7 +2954,9 @@ function fillLlmForm(profile, isNew = false) {
       }
     });
   }
-  llmDirty = false;
+  llmSavedSnapshot = isNew ? '' : formDirtyKey(readLlmForm());
+  if (isNew) syncLlmDirty();
+  else setLlmDirty(false);
 }
 
 function renderLlmSettings() {
@@ -2653,7 +2992,7 @@ async function activateLlmProfileById(id) {
     setLlmConfig(result.config);
     llmEditingId = result.profileId;
     llmNewDraft = null;
-    llmDirty = false;
+    setLlmDirty(false);
     llmKeyClear = false;
     llmProviderChanged = false;
     applyAssistantName();
@@ -2666,7 +3005,7 @@ async function activateLlmProfileById(id) {
     }
     clearTelemetry();
     setLlmStatus('Using ' + (profile?.label || 'saved profile') + '.');
-    if (activeLlm()?.provider !== 'ollama' && leaseRequested && !job) release();
+    if (leaseRequested && !job && leasedDestination !== destinationOf(activeLlm())) release();
   } catch (error) {
     setLlmStatus(error.message, true);
     fillLlmSelect();
@@ -2704,7 +3043,7 @@ function applyProviderChange() {
     byId('llm-copy').disabled = true;
     byId('llm-clear-key').disabled = true;
   }
-  if (!byId('llm-label').value.trim()) byId('llm-label').value = spec.label;
+  syncDefaultProfileLabel(spec.defaultModel);
   updateLlmProviderUi();
   setModelStatus('');
   hideGrant();
@@ -2719,23 +3058,24 @@ function applyProviderChange() {
     refreshModelCapabilities({ queryApi: true });
     refreshPricingForForm({ force: false });
   }
-  llmDirty = true;
+  syncLlmDirty();
 }
 
 function draftProfileForTest(values) {
   const spec = providerSpec(values.provider);
+  const model = values.model || spec.defaultModel;
   return {
     id: llmEditingId || undefined,
-    label: values.label || spec.label,
-    name: values.assistantName,
+    label: values.label || model || spec.label,
     provider: values.provider,
     endpoint: values.endpoint,
-    model: values.model || spec.defaultModel,
+    model,
     thinking: values.thinking,
     contextWindow: values.contextWindow,
     maxContext: values.maxContext,
     maxOutputTokens: values.maxOutputTokens,
     thinkingCapabilities: values.thinkingCapabilities,
+    idleUnloadSeconds: values.idleUnloadSeconds,
     allowWebSearch: values.allowWebSearch,
     pricingMode: values.pricingMode,
     pricing: values.pricing,
@@ -2763,7 +3103,11 @@ async function loadModels() {
   try {
     const result = await worker('llm-models', testPayload(values));
     const models = applyModels(result.models, result.provider || values.provider, result.modelMeta);
-    if (!byId('llm-model').value && models.length) byId('llm-model').value = models[0];
+    if (!byId('llm-model').value && models.length) {
+      byId('llm-model').value = models[0];
+      syncDefaultProfileLabel(models[0]);
+      syncLlmDirty();
+    }
     const warned = noteModelChoice(models);
     if (!warned) {
       setModelStatus(models.length
@@ -2796,7 +3140,11 @@ async function testConnection() {
   try {
     const result = await worker('llm-test', testPayload(values));
     applyModels(result.models, result.provider || values.provider, result.modelMeta);
-    if (!byId('llm-model').value && result.models?.length) byId('llm-model').value = result.models[0];
+    if (!byId('llm-model').value && result.models?.length) {
+      byId('llm-model').value = result.models[0];
+      syncDefaultProfileLabel(result.models[0]);
+      syncLlmDirty();
+    }
     setModelStatus(result.mode === 'chat'
       ? 'The selected model answered a test request.'
       : 'Ollama is reachable and lists the selected model.');
@@ -2849,6 +3197,9 @@ function readLlmForm() {
     maxContext: llmCurrentCaps?.contextLength || 0,
     maxOutputTokens: llmCurrentCaps?.maxOutputTokens || llmPricingInfo?.entry?.maxOutputTokens || 0,
     thinkingCapabilities: llmCurrentCaps?.thinking || undefined,
+    idleUnloadSeconds: providerSpec(provider).local
+      ? Math.max(0, Math.min(3600, Math.floor(Number(byId('llm-idle-unload')?.value ?? DEFAULT_LOCAL_IDLE_SECONDS) || 0)))
+      : 0,
     allowWebSearch: byId('llm-allow-web-search').checked === true,
     pricingMode: byId('llm-pricing-mode').value === 'custom' ? 'custom' : 'auto',
     pricing: {
@@ -2858,7 +3209,6 @@ function readLlmForm() {
       webSearch: Math.max(0, Number(byId('llm-web-search-price').value) || 0),
     },
     key: byId('llm-key').value,
-    assistantName: byId('llm-assistant-name').value,
   };
 }
 
@@ -2896,7 +3246,7 @@ async function saveLlm() {
     const result = await worker('llm-save-profile', {
       profile: {
         id: llmEditingId || undefined,
-        label: values.label || spec.label,
+        label: values.label || values.model || spec.label,
         provider: values.provider,
         endpoint: values.endpoint,
         model: values.model,
@@ -2905,18 +3255,19 @@ async function saveLlm() {
         maxContext: values.maxContext,
         maxOutputTokens: values.maxOutputTokens,
         thinkingCapabilities: values.thinkingCapabilities,
+        idleUnloadSeconds: values.idleUnloadSeconds,
         allowWebSearch: values.allowWebSearch,
         pricingMode: values.pricingMode,
         pricing: values.pricing,
       },
       key: values.key.trim() || undefined,
       clearKey: llmKeyClear || (llmProviderChanged && !values.key.trim()),
-      assistantName: values.assistantName,
+      assistantName: '',
     });
     setLlmConfig(result.config);
     llmEditingId = result.profileId;
     llmNewDraft = null;
-    llmDirty = false;
+    setLlmDirty(false);
     llmKeyClear = false;
     llmProviderChanged = false;
     applyAssistantName();
@@ -2927,7 +3278,7 @@ async function saveLlm() {
       if (freshPricingEntry) setActivePricingEntry(profile, freshPricingEntry);
     }
     clearTelemetry();
-    if (activeLlm()?.provider !== 'ollama' && leaseRequested && !job) release();
+    if (leaseRequested && !job && leasedDestination !== destinationOf(activeLlm())) release();
     if (!profile) {
       setLlmStatus('Saved profile.');
       return;
@@ -2952,7 +3303,7 @@ async function deleteLlmProfile() {
     llmEditingId = result.profileId || null;
     llmNewDraft = llmEditingId ? null : defaultProfile('cloud');
     if (llmNewDraft) llmNewDraft.label = '';
-    llmDirty = false;
+    setLlmDirty(false);
     llmKeyClear = false;
     applyAssistantName();
     fillLlmSelect();
@@ -2961,7 +3312,7 @@ async function deleteLlmProfile() {
     else fillLlmForm(llmNewDraft, true);
     clearTelemetry();
     setLlmStatus('Deleted the profile.');
-    if (activeLlm()?.provider !== 'ollama' && leaseRequested && !job) release();
+    if (leaseRequested && !job && leasedDestination !== destinationOf(activeLlm())) release();
   } catch (error) {
     setLlmStatus(error.message, true);
   }
@@ -3044,26 +3395,45 @@ async function importFile(file) {
 const askSection = byId('ai');
 const askHandle = byId('ai-resize');
 const ASK_MIN = 110;
-const askMax = () => Math.max(ASK_MIN, Math.min(window.innerHeight - 290, window.innerHeight * 0.85));
-let askHeight = Math.min(window.innerHeight * 0.41, 310);
+let preferredAskHeight = Math.min(window.innerHeight * 0.41, 310);
+let askHeight = preferredAskHeight;
 let askDrag = null;
 
-function setAskHeight(height, persist = false) {
-  askHeight = Math.round(Math.min(askMax(), Math.max(ASK_MIN, Number(height) || ASK_MIN)));
+function reservedHeightOutsideAsk() {
+  let used = 68; // #comments min-height so comment feed stays reachable
+  for (const el of document.body.children) {
+    if (el === askSection || el.id === 'comments' || el.tagName === 'DIALOG' || el.tagName === 'SCRIPT' || el.hidden) continue;
+    used += el.getBoundingClientRect().height;
+  }
+  return Math.ceil(used);
+}
+
+const askMax = () => Math.max(ASK_MIN, window.innerHeight - reservedHeightOutsideAsk());
+
+function setAskHeight(height, persist = false, updatePreferred = true) {
+  const max = askMax();
+  const clamped = Math.round(Math.min(max, Math.max(ASK_MIN, Number(height) || ASK_MIN)));
+  askHeight = clamped;
+  if (updatePreferred) preferredAskHeight = clamped;
   askSection.style.height = askHeight + 'px';
   askHandle.setAttribute('aria-valuenow', String(askHeight));
-  askHandle.setAttribute('aria-valuemax', String(Math.round(askMax())));
+  askHandle.setAttribute('aria-valuemax', String(Math.round(max)));
   if (persist) {
-    try { localStorage.setItem('ytct-ask-height', String(askHeight)); } catch { }
+    try { localStorage.setItem('ytct-ask-height', String(preferredAskHeight)); } catch { }
   }
   return askHeight;
 }
 
+function clampAskPanel() {
+  if (mode !== 'ai' || askExpanded) return;
+  setAskHeight(preferredAskHeight, false, false);
+}
+
 try {
   const stored = Number(localStorage.getItem('ytct-ask-height'));
-  if (Number.isFinite(stored) && stored > 0) askHeight = stored;
+  if (Number.isFinite(stored) && stored > 0) preferredAskHeight = stored;
 } catch { }
-setAskHeight(askHeight);
+setAskHeight(preferredAskHeight, false, false);
 
 askHandle.addEventListener('pointerdown', (event) => {
   if (event.button !== 0) return;
@@ -3089,9 +3459,9 @@ askHandle.addEventListener('keydown', (event) => {
   else if (event.key === 'ArrowDown') { setAskHeight(askHeight - step, true); event.preventDefault(); }
 });
 window.addEventListener('resize', () => {
-  setAskHeight(askHeight);
   resizeAskInput();
   resizeSearchInput();
+  clampAskPanel();
 });
 
 byId('search-mode').addEventListener('click', () => setMode('search'));
@@ -3203,9 +3573,8 @@ byId('close-telemetry').addEventListener('click', () => {
   renderTelemetry();
 });
 byId('unpin-telemetry').addEventListener('click', () => {
-  telemetryPins.clear();
+  saveTelemetryPins(new Set());
   renderTelemetry();
-  saveTelemetryPins();
 });
 byId('drawer-tools-badge').addEventListener('click', () => {
   telemetryDrawerOpen = false;
@@ -3215,10 +3584,29 @@ byId('drawer-tools-badge').addEventListener('click', () => {
 });
 byId('llm-pricing-mode').addEventListener('change', () => {
   renderPricingUi();
-  llmDirty = true;
+  syncLlmDirty();
 });
 byId('llm-pricing-refresh').addEventListener('click', () => {
   refreshPricingForForm({ force: true });
+});
+byId('llm-spend-reset').addEventListener('click', async () => {
+  const provider = byId('llm-provider').value || 'cloud';
+  const model = byId('llm-model').value.trim();
+  const key = spendRecordKey({ id: llmEditingId || '', provider, model });
+  if (!Object.hasOwn(llmSpend, key)) return;
+  try {
+    const updated = await worker('llm-spend', { action: 'reset', key });
+    if (updated && typeof updated === 'object') llmSpend = updated;
+    renderSpendUi(provider);
+  } catch {}
+});
+byId('llm-spend-reset-all').addEventListener('click', async () => {
+  if (!window.confirm('Reset all recorded API spend across all models and profiles?')) return;
+  try {
+    const updated = await worker('llm-spend', { action: 'reset', all: true });
+    if (updated && typeof updated === 'object') llmSpend = updated;
+    renderSpendUi();
+  } catch {}
 });
 byId('load-saved-export').addEventListener('click', loadSavedExport);
 byId('clear-cache').addEventListener('click', clearSavedExports);
@@ -3273,10 +3661,64 @@ for (const tab of settingsTabs) {
 }
 
 // LLM profile controls
-byId('settings-llm').addEventListener('input', () => { llmDirty = true; });
-byId('settings-llm').addEventListener('change', () => { llmDirty = true; });
+byId('settings-llm').addEventListener('input', (event) => {
+  if (event.target?.id === 'llm-profile-select') return;
+  syncLlmDirty();
+});
+byId('settings-llm').addEventListener('change', (event) => {
+  if (event.target?.id === 'llm-profile-select') return;
+  syncLlmDirty();
+});
+byId('llm-label').addEventListener('input', () => {
+  const val = byId('llm-label').value.trim();
+  const mod = byId('llm-model').value.trim();
+  llmLabelCustom = !!val && val !== mod;
+});
+byId('llm-label').addEventListener('keydown', (event) => {
+  if (!llmRenaming) return;
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    llmRenaming = false;
+    fillLlmSelect();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    const saved = llm.profiles.find((row) => row.id === llmEditingId);
+    if (saved) {
+      byId('llm-label').value = saved.label || saved.model || '';
+      llmLabelCustom = !!saved.label && saved.label !== saved.model;
+    }
+    llmRenaming = false;
+    syncLlmDirty();
+    fillLlmSelect();
+  }
+});
+byId('llm-rename-btn').addEventListener('click', () => {
+  if (!llmEditingId) {
+    const active = activeLlm();
+    if (!active) return;
+    llmEditingId = active.id;
+    llmNewDraft = null;
+    llmKeyClear = false;
+    llmProviderChanged = false;
+    fillLlmForm(active);
+    fillLlmSelect();
+    setLlmStatus('');
+    return;
+  }
+  llmRenaming = !llmRenaming;
+  fillLlmSelect();
+  if (llmRenaming) {
+    const input = byId('llm-label');
+    input.focus();
+    input.select();
+  }
+});
 byId('llm-provider').addEventListener('change', applyProviderChange);
 byId('llm-model').addEventListener('input', () => {
+  const mod = byId('llm-model').value.trim();
+  syncDefaultProfileLabel(mod);
+  renderSpendUi();
   clearTimeout(llmModelDebounce);
   llmModelDebounce = setTimeout(() => {
     refreshModelCapabilities({ queryApi: true });
@@ -3284,6 +3726,9 @@ byId('llm-model').addEventListener('input', () => {
   }, 250);
 });
 byId('llm-model').addEventListener('change', () => {
+  const mod = byId('llm-model').value.trim();
+  syncDefaultProfileLabel(mod);
+  renderSpendUi();
   clearTimeout(llmModelDebounce);
   refreshModelCapabilities({ queryApi: true });
   refreshPricingForForm({ force: true });
@@ -3291,14 +3736,14 @@ byId('llm-model').addEventListener('change', () => {
 byId('llm-context-slider').addEventListener('input', () => {
   const step = llmCurrentSteps[Number(byId('llm-context-slider').value)];
   if (step) byId('llm-context').value = String(step);
-  llmDirty = true;
+  syncLlmDirty();
 });
 byId('llm-context').addEventListener('input', () => {
   const value = Number(byId('llm-context').value);
   if (Number.isFinite(value) && value >= 1024) {
     byId('llm-context-slider').value = String(nearestStepIndex(llmCurrentSteps, value));
   }
-  llmDirty = true;
+  syncLlmDirty();
 });
 byId('llm-context').addEventListener('change', () => {
   const input = byId('llm-context');
@@ -3306,6 +3751,7 @@ byId('llm-context').addEventListener('change', () => {
   const clamped = Math.max(1024, Math.min(maxBound, Math.floor(Number(input.value) || 32768)));
   input.value = String(clamped);
   byId('llm-context-slider').value = String(nearestStepIndex(llmCurrentSteps, clamped));
+  syncLlmDirty();
 });
 byId('llm-endpoint').addEventListener('change', () => {
   const provider = byId('llm-provider').value;
@@ -3329,7 +3775,7 @@ byId('llm-endpoint').addEventListener('input', () => {
     byId('llm-key-mask').textContent = changed ? 'Enter a key for the new endpoint.' : 'Saved key ' + maskKey(saved.keyHint);
     byId('llm-key').placeholder = keep ? 'Leave blank to keep ' + maskKey(saved.keyHint) : 'API key';
   }
-  llmDirty = true;
+  syncLlmDirty();
 });
 byId('llm-load-models').addEventListener('click', loadModels);
 byId('llm-test').addEventListener('click', testConnection);
@@ -3367,7 +3813,7 @@ byId('llm-key').addEventListener('input', () => {
       ? 'New key will replace ' + maskKey(profile.keyHint)
       : 'New key will be saved';
   }
-  llmDirty = true;
+  syncLlmDirty();
 });
 byId('llm-reveal').addEventListener('click', revealLlmKey);
 byId('llm-copy').addEventListener('click', copyLlmKey);
@@ -3382,6 +3828,7 @@ byId('llm-clear-key').addEventListener('click', () => {
   byId('llm-reveal').disabled = true;
   byId('llm-copy').disabled = true;
   setLlmStatus('The saved key will be removed when you save this profile.');
+  syncLlmDirty();
 });
 byId('import-export').addEventListener('click', () => byId('import-file').click());
 byId('import-file').addEventListener('change', (event) => {
@@ -3434,8 +3881,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     savedPresets = changes.searchPresets.newValue;
     renderSavedPresets();
   }
-  if (changes.telemetryPins?.newValue) {
-    telemetryPins = new Set(Array.isArray(changes.telemetryPins.newValue) ? changes.telemetryPins.newValue : []);
+  if (changes.telemetryPinsByProfile?.newValue) {
+    const nextMap = changes.telemetryPinsByProfile.newValue;
+    telemetryPinsByProfile = nextMap && typeof nextMap === 'object' && !Array.isArray(nextMap) ? nextMap : {};
     renderTelemetry();
   }
   if (changes.telemetryCache?.newValue) {
@@ -3443,6 +3891,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
     telemetryCache = nextCache && typeof nextCache === 'object' && !Array.isArray(nextCache) ? nextCache : {};
     syncPrePromptTelemetry();
     renderTelemetry();
+  }
+  if (changes.llmSpend?.newValue) {
+    const nextSpend = changes.llmSpend.newValue;
+    llmSpend = nextSpend && typeof nextSpend === 'object' && !Array.isArray(nextSpend) ? nextSpend : {};
+    if (dialog.open && settingsTab === 'llm') renderSpendUi();
   }
   if (changes.approvedLlmDestinations?.newValue) {
     approvedModels.clear();
@@ -3480,6 +3933,7 @@ if (tabId > 0) {
   loadSearchPresets();
   loadTelemetryPins();
   loadTelemetryCache();
+  loadLlmSpend();
   loadApprovedModels();
   loadLlmConfig();
 } else {

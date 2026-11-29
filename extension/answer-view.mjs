@@ -1,8 +1,15 @@
 import { timestampAnchor } from './comments-view.mjs';
 
 const { TIMESTAMP_PATTERN, parseTimestampToSeconds, sourceKey } = YTCT;
-const markdown = window.markdownit?.({ html: false });
-const linkPattern = new RegExp(String.raw`\[(C[1-9]\d*)\]|(?<![\p{L}\p{N}_])@([\p{L}\p{N}\p{M}_.-]{2,30})|` + TIMESTAMP_PATTERN, 'gu');
+let markdownInstance = null;
+const getMarkdown = () => {
+  if (!markdownInstance && globalThis.window?.markdownit) {
+    markdownInstance = globalThis.window.markdownit({ html: false });
+  }
+  return markdownInstance;
+};
+const linkPattern = new RegExp(String.raw`\[(C[1-9]\d*)\]|` + TIMESTAMP_PATTERN, 'gu');
+const inlineTimestampOnlyPattern = /^\d{1,4}:(?:[0-5]\d:)?[0-5]\d(?:\s*(?:[-–—,/]|to)\s*\d{1,4}:(?:[0-5]\d:)?[0-5]\d)*$/i;
 const safeTags = new Set('p h1 h2 h3 h4 h5 h6 ul ol li blockquote hr br table thead tbody tr th td em strong s code'.split(' '));
 
 function commentLink(id, jump) {
@@ -13,6 +20,17 @@ function commentLink(id, jump) {
     jump(id);
   });
   return link;
+}
+
+function isYouTubeChannelLink(href) {
+  try {
+    const url = new URL(href);
+    const host = url.hostname.toLowerCase();
+    return (host === 'www.youtube.com' || host === 'youtube.com' || host === 'm.youtube.com')
+      && /^\/(?:@|channel\/|c\/|user\/)/i.test(url.pathname);
+  } catch {
+    return false;
+  }
 }
 
 function externalLink(href) {
@@ -35,19 +53,11 @@ function inRange(links, seconds) {
 function appendText(node, text, links, actions) {
   let end = 0;
   for (const match of text.matchAll(linkPattern)) {
-    let label = match[0];
+    const label = match[0];
     let link;
     if (match[1] && links.comments.has(match[1])) link = commentLink(links.comments.get(match[1]), actions.jump);
-    if (match[2]) {
-      const handle = match[2].replace(/[.-]+$/, '');
-      const url = links.authors.get(handle.toLowerCase());
-      if (url) {
-        link = externalLink(url);
-        label = '@' + handle;
-      }
-    }
-    if (match[3]) {
-      const seconds = parseTimestampToSeconds(match[3]);
+    else if (match[2]) {
+      const seconds = parseTimestampToSeconds(match[2]);
       if (inRange(links, seconds)) link = timestampAnchor(links.key, seconds, actions.seek);
     }
     if (!link) continue;
@@ -70,7 +80,33 @@ function makeLink(href, label, links, actions) {
     const time = /^\d+s?$/.test(value) ? parseInt(value, 10) : parseTimestampToSeconds(label);
     if (inRange(links, time)) return timestampAnchor(links.key, time, actions.seek);
   }
+  // Never turn YouTube @username / channel links into highlighted hyperlinks.
+  if (isYouTubeChannelLink(href)) return document.createElement('span');
   return externalLink(href);
+}
+
+function renderInlineCode(parent, content, links, actions, linkDepth) {
+  const trimmed = String(content || '').trim();
+  if (!linkDepth && trimmed) {
+    const commentMatch = /^\[?(C[1-9]\d*)\]?$/.exec(trimmed);
+    if (commentMatch && links.comments.has(commentMatch[1])) {
+      const link = commentLink(links.comments.get(commentMatch[1]), actions.jump);
+      link.textContent = '[' + commentMatch[1] + ']';
+      parent.append(link);
+      return;
+    }
+    if (inlineTimestampOnlyPattern.test(trimmed)) {
+      const hasValidTimestamp = [...trimmed.matchAll(new RegExp(TIMESTAMP_PATTERN, 'gu'))]
+        .some((m) => inRange(links, parseTimestampToSeconds(m[1])));
+      if (hasValidTimestamp) {
+        appendText(parent, trimmed, links, actions);
+        return;
+      }
+    }
+  }
+  const child = document.createElement('code');
+  child.textContent = content;
+  parent.append(child);
 }
 
 function renderTokens(root, tokens, links, actions) {
@@ -85,6 +121,8 @@ function renderTokens(root, tokens, links, actions) {
     } else if (token.type === 'text') {
       if (linkDepth) parent.append(token.content);
       else appendText(parent, token.content, links, actions);
+    } else if (token.type === 'code_inline') {
+      renderInlineCode(parent, token.content, links, actions, linkDepth);
     } else if (token.type === 'softbreak') parent.append(' ');
     else if (token.type === 'image') parent.append(token.content || '');
     else if (token.type === 'fence' || token.type === 'code_block') {
@@ -111,6 +149,7 @@ function renderTokens(root, tokens, links, actions) {
 
 export function renderAnswer(node, text, links, actions) {
   const fragment = document.createDocumentFragment();
+  const markdown = getMarkdown();
   try {
     if (markdown) renderTokens(fragment, markdown.parse(text, {}), links, actions);
     else appendText(fragment, text, links, actions);

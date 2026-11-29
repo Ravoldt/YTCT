@@ -4,8 +4,9 @@ import { connectLoopback, hasOllamaAccess, relayLoopback, teardownLoopback } fro
 import { connectOffscreen, saveDownload } from './offscreen-worker.mjs';
 import { normalizeEntry } from './export-entry.mjs';
 import {
-  activateLlmProfile, activeOllamaModel, connectLlmChat, deleteLlmProfile,
+  activateLlmProfile, activeLocalProfile, activeOllamaModel, connectLlmChat, deleteLlmProfile,
   getLlmConfig, getLlmModelInfo, listLlmModels, revealLlmKey, saveLlmProfile, testLlmConnection,
+  unloadLocalServerModel,
 } from './llm-worker.mjs';
 import { lookupPricingInWorker, PRICING_TTL_MS } from './pricing.mjs';
 import { DEFAULT_TELEMETRY_PINS } from './telemetry.mjs';
@@ -25,6 +26,7 @@ protectStorage.catch(() => {});
 
 let cacheQueue = Promise.resolve();
 let modelQueue = Promise.resolve();
+let localIdleTimer = null;
 const activeChats = new Map();
 
 function cacheTask(action) {
@@ -139,15 +141,21 @@ function normalizeSearchPreset(raw, index = 0) {
 }
 
 async function telemetryPinsAction(message) {
-  const stored = (await chrome.storage.local.get('telemetryPins')).telemetryPins;
-  let pins = stored === undefined
-    ? [...DEFAULT_TELEMETRY_PINS]
-    : (Array.isArray(stored) ? stored.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80).slice(0, 60) : []);
-  if (message.action === 'set' && Array.isArray(message.pins)) {
-    pins = [...new Set(message.pins.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80))].slice(0, 60);
-    await chrome.storage.local.set({ telemetryPins: pins });
+  const stored = (await chrome.storage.local.get('telemetryPinsByProfile')).telemetryPinsByProfile;
+  const map = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+  const cleanPins = (arr) => [...new Set(
+    (Array.isArray(arr) ? arr : []).filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 80),
+  )].slice(0, 60);
+  if (message.action === 'getAll') return map;
+  const profileId = typeof message.profileId === 'string' ? message.profileId.trim().slice(0, 80) : '';
+  if (message.action === 'set' && profileId && Array.isArray(message.pins)) {
+    map[profileId] = cleanPins(message.pins);
+    const trimmed = Object.fromEntries(Object.entries(map).slice(-50));
+    await chrome.storage.local.set({ telemetryPinsByProfile: trimmed });
+    return trimmed[profileId];
   }
-  return pins;
+  if (profileId && Object.hasOwn(map, profileId)) return cleanPins(map[profileId]);
+  return [...DEFAULT_TELEMETRY_PINS];
 }
 
 async function telemetryCacheAction(message) {
@@ -162,6 +170,48 @@ async function telemetryCacheAction(message) {
     return trimmed;
   }
   return cache;
+}
+
+async function llmSpendAction(message) {
+  const stored = (await chrome.storage.local.get('llmSpend')).llmSpend;
+  const spend = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+  if (message.action === 'record' && typeof message.key === 'string' && message.key.trim()) {
+    const key = message.key.trim().slice(0, 600);
+    const cost = Math.max(0, Number(message.cost) || 0);
+    if (!Number.isFinite(cost) || cost <= 0) return spend;
+    const prev = spend[key] && typeof spend[key] === 'object' ? spend[key] : {};
+    const intPos = (v) => Math.max(0, Math.floor(Number(v) || 0));
+    spend[key] = {
+      profileId: String(message.profileId || prev.profileId || '').slice(0, 80),
+      provider: String(message.provider || prev.provider || '').slice(0, 40),
+      model: String(message.model || prev.model || '').slice(0, 160),
+      label: String(message.label || prev.label || message.model || '').slice(0, 80),
+      totalCost: Number(((Number(prev.totalCost) || 0) + cost).toFixed(8)),
+      promptCount: (Math.floor(Number(prev.promptCount) || 0)) + 1,
+      inputTokens: (Math.floor(Number(prev.inputTokens) || 0)) + intPos(message.inputTokens),
+      cachedTokens: (Math.floor(Number(prev.cachedTokens) || 0)) + intPos(message.cachedTokens),
+      outputTokens: (Math.floor(Number(prev.outputTokens) || 0)) + intPos(message.outputTokens),
+      updatedAt: Date.now(),
+    };
+    const entries = Object.entries(spend)
+      .sort(([, a], [, b]) => (b?.updatedAt || 0) - (a?.updatedAt || 0))
+      .slice(0, 100);
+    const trimmed = Object.fromEntries(entries);
+    await chrome.storage.local.set({ llmSpend: trimmed });
+    return trimmed;
+  }
+  if (message.action === 'reset') {
+    if (message.all === true) {
+      await chrome.storage.local.set({ llmSpend: {} });
+      return {};
+    }
+    if (typeof message.key === 'string' && Object.hasOwn(spend, message.key)) {
+      delete spend[message.key];
+      await chrome.storage.local.set({ llmSpend: spend });
+    }
+    return spend;
+  }
+  return spend;
 }
 
 async function llmApprovalsAction(message) {
@@ -323,38 +373,119 @@ async function cacheAction(message, tabId) {
   return { saved: true };
 }
 
-async function reconcileModel({ acquire, release, tabId } = {}) {
-  const state = await sessionValue('model', { leases: {}, ownedModels: [] });
+function localModelKey(provider, endpoint, model) {
+  const normModel = provider === 'ollama' ? modelName(model) : String(model || '').trim();
+  return JSON.stringify([provider || '', endpoint || '', normModel]);
+}
+
+function scheduleLocalIdleCheck(leases) {
+  clearTimeout(localIdleTimer);
+  localIdleTimer = null;
+  let earliest = Infinity;
+  for (const lease of Object.values(leases || {})) {
+    const idleSec = Math.floor(Number(lease?.idleUnloadSeconds) || 0);
+    if (!lease || lease.busy || idleSec <= 0) continue;
+    const last = Number(lease.lastActivityAt) || Date.now();
+    const deadline = last + idleSec * 1000;
+    if (deadline < earliest) earliest = deadline;
+  }
+  if (!Number.isFinite(earliest)) {
+    chrome.alarms.clear('local-model-idle').catch(() => {});
+    return;
+  }
+  const delay = Math.max(250, earliest - Date.now());
+  if (delay <= 65000) {
+    localIdleTimer = setTimeout(() => {
+      modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
+    }, delay);
+  }
+  chrome.alarms.create('local-model-idle', { when: Math.max(Date.now() + 1000, earliest) });
+}
+
+async function reconcileModel({ acquire, markIdle, release, tabId, checkIdle = false } = {}) {
+  const state = await sessionValue('model', { leases: {}, ownedModels: [], ownedLocal: {} });
   state.ownedModels ??= state.owned && state.model ? [modelName(state.model)] : [];
-  for (const lease of Object.values(state.leases)) lease.model = modelName(lease.model || state.model || '');
+  state.ownedLocal ??= {};
+  const now = Date.now();
+  for (const lease of Object.values(state.leases)) {
+    if (!lease.provider) lease.provider = 'ollama';
+    if (lease.provider === 'ollama') lease.model = modelName(lease.model || state.model || '');
+    lease.key ||= localModelKey(lease.provider, lease.endpoint || '', lease.model);
+  }
   const live = new Set((await chrome.runtime.getContexts({})).map((context) => context.documentId));
   for (const [document, lease] of Object.entries(state.leases)) {
-    if (document === release || (tabId && lease.tabId === tabId) || !live.has(document)
-      || (document === acquire?.document && lease.model !== acquire.model)) {
+    const idleSec = Math.floor(Number(lease.idleUnloadSeconds) || 0);
+    const expired = checkIdle && !lease.busy && idleSec > 0
+      && (now - (Number(lease.lastActivityAt) || 0)) >= idleSec * 1000 - 200;
+    if (document === release || (tabId && lease.tabId === tabId) || !live.has(document) || expired
+      || (document === acquire?.document && lease.key !== acquire.key)) {
       activeChats.get(document)?.();
       delete state.leases[document];
     }
   }
+  if (markIdle && state.leases[markIdle]) {
+    state.leases[markIdle].busy = false;
+    state.leases[markIdle].lastActivityAt = Date.now();
+  }
   let result;
   if (acquire) {
     if (!live.has(acquire.document)) throw new Error('The side panel has closed.');
-    if (!await hasOllamaAccess()) {
-      const error = new Error('Host access is missing for http://127.0.0.1:11434. Open “Grant network access” in Settings → LLM, then try again.');
-      error.code = 'HOST_ACCESS';
-      throw error;
+    const provider = acquire.provider || 'ollama';
+    const idleUnloadSeconds = Math.max(0, Math.min(3600, Math.floor(Number(acquire.idleUnloadSeconds) || 0)));
+    if (provider === 'ollama') {
+      if (!await hasOllamaAccess()) {
+        const error = new Error('Host access is missing for http://127.0.0.1:11434. Open “Grant network access” in Settings → LLM, then try again.');
+        error.code = 'HOST_ACCESS';
+        throw error;
+      }
+      const model = modelName(acquire.model);
+      const resident = await loadedModel(model);
+      if (!resident && !state.ownedModels.includes(model)) state.ownedModels.push(model);
+      const key = localModelKey('ollama', 'http://127.0.0.1:11434', model);
+      state.leases[acquire.document] = {
+        tabId: acquire.tabId,
+        key,
+        provider: 'ollama',
+        endpoint: 'http://127.0.0.1:11434',
+        model,
+        profileId: acquire.profileId || '',
+        idleUnloadSeconds,
+        busy: true,
+        lastActivityAt: Date.now(),
+      };
+      result = { resident, model };
+    } else {
+      const key = localModelKey(provider, acquire.endpoint || '', acquire.model);
+      if (provider === 'llamacpp' || provider === 'lmstudio' || provider === 'openwebui') {
+        state.ownedLocal[key] = {
+          provider,
+          endpoint: acquire.endpoint || '',
+          model: acquire.model,
+          profileId: acquire.profileId || '',
+        };
+      }
+      state.leases[acquire.document] = {
+        tabId: acquire.tabId,
+        key,
+        provider,
+        endpoint: acquire.endpoint || '',
+        model: acquire.model,
+        profileId: acquire.profileId || '',
+        idleUnloadSeconds,
+        busy: true,
+        lastActivityAt: Date.now(),
+      };
+      result = { resident: null, model: acquire.model };
     }
-    const { model } = acquire;
-    const resident = await loadedModel(model);
-    if (!resident && !state.ownedModels.includes(model)) state.ownedModels.push(model);
-    state.leases[acquire.document] = { tabId: acquire.tabId, model };
-    result = { resident, model };
   }
   delete state.owned;
   delete state.model;
   await chrome.storage.session.set({ model: state });
+
+  // Unload Ollama models that no longer have any active lease.
   if (state.ownedModels.length && await hasOllamaAccess()) {
     for (const model of [...state.ownedModels]) {
-      if (Object.values(state.leases).some((lease) => lease.model === model)) continue;
+      if (Object.values(state.leases).some((lease) => lease.provider === 'ollama' && lease.model === model)) continue;
       try {
         if (await loadedModel(model)) await unloadModel(model, relayLoopback);
         state.ownedModels = state.ownedModels.filter((name) => name !== model);
@@ -362,8 +493,23 @@ async function reconcileModel({ acquire, release, tabId } = {}) {
         // Maintenance will retry a failed unload.
       }
     }
-    await chrome.storage.session.set({ model: state });
   }
+
+  // Unload llama.cpp / LM Studio / Open WebUI models that no longer have any active lease.
+  const localKeys = Object.keys(state.ownedLocal);
+  if (localKeys.length) {
+    for (const key of localKeys) {
+      if (Object.values(state.leases).some((lease) => lease.key === key)) continue;
+      const target = state.ownedLocal[key];
+      try {
+        await unloadLocalServerModel(target);
+      } catch {}
+      delete state.ownedLocal[key];
+    }
+  }
+
+  await chrome.storage.session.set({ model: state });
+  scheduleLocalIdleCheck(state.leases);
   return result;
 }
 
@@ -406,6 +552,9 @@ async function handle(message, sender) {
     case 'telemetry-cache':
       if (!panelTab) throw new Error('Open the side panel to manage cached telemetry.');
       return cacheTask(() => telemetryCacheAction(message));
+    case 'llm-spend':
+      if (!panelTab) throw new Error('Open the side panel to manage API spend.');
+      return cacheTask(() => llmSpendAction(message));
     case 'llm-approvals':
       if (!panelTab) throw new Error('Open the side panel to manage assistant approvals.');
       return cacheTask(() => llmApprovalsAction(message));
@@ -471,14 +620,28 @@ async function handle(message, sender) {
       if (!panelTab) throw new Error('Open the side panel to configure the LLM.');
       return testLlmConnection(message);
     case 'model-acquire':
+    case 'model-idle':
     case 'model-release':
       if (!panelTab) throw new Error('Open the assistant panel in the side panel.');
       return modelTask(async () => {
         const document = await panelDocument(sender);
         if (!document) throw new Error('Open the assistant panel in the side panel.');
         if (message.type === 'model-release') return reconcileModel({ release: document });
-        const model = modelName(await activeOllamaModel(message.profileId, message.destination));
-        return reconcileModel({ acquire: { document, tabId, model } });
+        if (message.type === 'model-idle') return reconcileModel({ markIdle: document });
+        const profile = await activeLocalProfile(message.profileId, message.destination);
+        const key = localModelKey(profile.provider, profile.endpoint, profile.model);
+        return reconcileModel({
+          acquire: {
+            document,
+            tabId,
+            key,
+            provider: profile.provider,
+            endpoint: profile.endpoint,
+            model: profile.provider === 'ollama' ? modelName(profile.model) : profile.model,
+            profileId: profile.id,
+            idleUnloadSeconds: profile.idleUnloadSeconds,
+          },
+        });
       });
     default:
       throw new Error('Unknown extension action.');
@@ -518,10 +681,14 @@ function sanitizeOllamaPayload(payload, leasedModel) {
     model: payload.model,
     messages,
     stream: true,
-    keep_alive: '5m',
     truncate: false,
     shift: false,
   };
+  if (typeof payload.keep_alive === 'number' && Number.isFinite(payload.keep_alive) && payload.keep_alive >= 0) {
+    result.keep_alive = Math.min(3600, Math.floor(payload.keep_alive));
+  } else if (payload.keep_alive !== undefined) {
+    result.keep_alive = '5m';
+  }
   if (typeof payload.think === 'boolean' || ['low', 'medium', 'high'].includes(payload.think)) {
     result.think = payload.think;
   }
@@ -564,7 +731,8 @@ function connectChat(port) {
       documentId = await document;
       const state = await sessionValue('model', { leases: {} });
       if (!connected) return;
-      const leasedModel = state.leases[documentId]?.model;
+      const lease = state.leases[documentId];
+      const leasedModel = lease?.provider === 'ollama' ? lease.model : '';
       const cleanPayload = leasedModel ? sanitizeOllamaPayload(payload, leasedModel) : null;
       if (!cleanPayload) {
         throw new Error('Start a question from the side panel to connect to Ollama.');
@@ -624,6 +792,10 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 chrome.runtime.onStartup.addListener(() => chrome.alarms.create('maintenance', { periodInMinutes: 30 }));
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'local-model-idle') {
+    modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
+    return;
+  }
   if (alarm.name !== 'maintenance') return;
   cacheTask(async () => {
     const { index, settings, visits } = await cacheState();
@@ -631,5 +803,5 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     if (removed.length) await persistCache(index, removed);
     await removeOrphanedExports(index);
   }).catch(() => {});
-  modelTask(() => reconcileModel()).catch(() => {});
+  modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
 });

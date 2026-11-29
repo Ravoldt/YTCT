@@ -331,12 +331,23 @@
         models populate automatically when host access is granted. Load models sends a model-list request. Test also
         sends a short sample prompt to compatible endpoints.</p>
       <div class="llm-top">
-        <label>Active profile <select id="llm-profile-select"></select></label>
+        <div class="profile-row">
+          <label for="llm-profile-select" id="llm-profile-label">Profile</label>
+          <div class="profile-control">
+            <select id="llm-profile-select" aria-label="Active profile"></select>
+            <input id="llm-label" maxlength="60" autocomplete="off" placeholder="Model name" aria-label="Profile name" hidden>
+            <button type="button" id="llm-rename-btn" class="icon profile-edit-btn" title="Rename profile" aria-label="Rename profile">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path id="llm-rename-icon" d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+            </button>
+          </div>
+        </div>
         <div class="button-row">
           <button type="button" id="llm-new" class="pill" title="New profile">New</button>
           <button type="button" id="llm-delete" class="pill" title="Delete active profile">Delete</button>
           <button type="button" id="llm-test" class="pill" title="Test connection">Test</button>
-          <button type="button" id="llm-save" class="pill primary" title="Save LLM settings">Save</button>
+          <button type="button" id="llm-save" class="pill" title="Save LLM settings">Save</button>
         </div>
         <p id="llm-status" class="hint" role="status"></p>
         <div id="llm-grant" class="llm-grant" hidden>
@@ -347,7 +358,6 @@
 
       <fieldset>
         <legend id="llm-form-title">New profile</legend>
-        <label>Profile name <input id="llm-label" maxlength="60" autocomplete="off" placeholder="Profile name"></label>
         <label>Provider
           <select id="llm-provider">
             <option value="cloud">Custom OpenAI-compatible</option>
@@ -400,6 +410,17 @@
             <p id="llm-context-hint" class="hint"></p>
           </div>
         </div>
+        <label id="llm-idle-wrap" hidden>Unload idle model from VRAM
+          <select id="llm-idle-unload">
+            <option value="30">30 seconds</option>
+            <option value="60">1 minute</option>
+            <option value="120">2 minutes (default)</option>
+            <option value="180">3 minutes</option>
+            <option value="300">5 minutes</option>
+            <option value="600">10 minutes</option>
+            <option value="0">Server default (keep loaded)</option>
+          </select>
+        </label>
         <p id="llm-endpoint-hint" class="hint"></p>
       </fieldset>
 
@@ -432,12 +453,20 @@
             <label>Web search ($ / 1k) <input id="llm-web-search-price" type="number" min="0" step="0.0001" inputmode="decimal"></label>
           </div>
         </div>
-      </fieldset>
-
-      <fieldset>
-        <legend>Assistant name</legend>
-        <label>Name <input id="llm-assistant-name" maxlength="32" autocomplete="off" placeholder="LLM"></label>
-        <p class="hint">Used by the Ask button and heading. Leave blank to derive it from the model.</p>
+        <div id="llm-spend-box" class="pricing-box spend-box">
+          <div class="pricing-head">
+            <span class="spend-title">Total API spend</span>
+            <button type="button" id="llm-spend-reset" class="link-btn" title="Reset recorded spend for this model">Reset</button>
+          </div>
+          <div id="llm-spend-current" class="rate-summary"></div>
+          <details id="llm-spend-all-wrap" class="spend-details" hidden>
+            <summary id="llm-spend-all-summary"></summary>
+            <div id="llm-spend-all-list" class="spend-list"></div>
+            <div class="spend-all-actions">
+              <button type="button" id="llm-spend-reset-all" class="link-btn">Reset all</button>
+            </div>
+          </details>
+        </div>
       </fieldset>
     </div>
     </div>

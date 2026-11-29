@@ -49,6 +49,14 @@ export function pruneLiteLlmCatalog(raw) {
     const cw = posNum(row.cache_creation_input_token_cost);
     const i200 = posNum(row.input_cost_per_token_above_200k_tokens);
     const o200 = posNum(row.output_cost_per_token_above_200k_tokens);
+    const cr200 = posNum(row.cache_read_input_token_cost_above_200k_tokens);
+    const cw200 = posNum(row.cache_creation_input_token_cost_above_200k_tokens);
+    const ifx = posNum(row.input_cost_per_token_flex);
+    const ofx = posNum(row.output_cost_per_token_flex);
+    const crfx = posNum(row.cache_read_input_token_cost_flex);
+    const ipr = posNum(row.input_cost_per_token_priority);
+    const opr = posNum(row.output_cost_per_token_priority);
+    const crpr = posNum(row.cache_read_input_token_cost_priority);
     const srRaw = row.search_context_cost_per_query;
     const sr = posNum(typeof srRaw === 'object' && srRaw
       ? (srRaw.search_context_size_medium ?? srRaw.search_context_size_low ?? srRaw.search_context_size_high)
@@ -63,6 +71,14 @@ export function pruneLiteLlmCatalog(raw) {
     if (cw) entry.cw = cw;
     if (i200) entry.i200 = i200;
     if (o200) entry.o200 = o200;
+    if (cr200) entry.cr200 = cr200;
+    if (cw200) entry.cw200 = cw200;
+    if (ifx) entry.ifx = ifx;
+    if (ofx) entry.ofx = ofx;
+    if (crfx) entry.crfx = crfx;
+    if (ipr) entry.ipr = ipr;
+    if (opr) entry.opr = opr;
+    if (crpr) entry.crpr = crpr;
     if (sr) entry.sr = sr;
     if (mi >= 1024) entry.mi = mi;
     if (mo >= 256) entry.mo = mo;
@@ -166,6 +182,14 @@ export function normalizePricingEntry(entry, meta = {}) {
     cacheWritePerToken: posNum(entry.cw ?? entry.cacheWritePerToken),
     inputAbove200kPerToken: posNum(entry.i200 ?? entry.inputAbove200kPerToken),
     outputAbove200kPerToken: posNum(entry.o200 ?? entry.outputAbove200kPerToken),
+    cacheReadAbove200kPerToken: posNum(entry.cr200 ?? entry.cacheReadAbove200kPerToken),
+    cacheWriteAbove200kPerToken: posNum(entry.cw200 ?? entry.cacheWriteAbove200kPerToken),
+    inputFlexPerToken: posNum(entry.ifx ?? entry.inputFlexPerToken),
+    outputFlexPerToken: posNum(entry.ofx ?? entry.outputFlexPerToken),
+    cacheReadFlexPerToken: posNum(entry.crfx ?? entry.cacheReadFlexPerToken),
+    inputPriorityPerToken: posNum(entry.ipr ?? entry.inputPriorityPerToken),
+    outputPriorityPerToken: posNum(entry.opr ?? entry.outputPriorityPerToken),
+    cacheReadPriorityPerToken: posNum(entry.crpr ?? entry.cacheReadPriorityPerToken),
     webSearchPerQuery: posNum(entry.sr ?? entry.webSearchPerQuery),
     maxInputTokens: Math.floor(Number(entry.mi ?? entry.maxInputTokens ?? 0)) || 0,
     maxOutputTokens: Math.floor(Number(entry.mo ?? entry.maxOutputTokens ?? 0)) || 0,
@@ -193,7 +217,15 @@ export function lookupModelPricing(provider, modelId, catalog = null, snapshot =
   if (catalog?.models) {
     const hit = findInModels(catalog.models, provider, modelId);
     if (hit) {
-      return normalizePricingEntry(hit.entry, {
+      const snapHit = snapshot?.models ? findInModels(snapshot.models, provider, modelId) : null;
+      const merged = snapHit
+        ? {
+          ...hit.entry,
+          ...(!hit.entry.sr && snapHit.entry.sr ? { sr: snapHit.entry.sr } : {}),
+          ...(!hit.entry.ws && snapHit.entry.ws ? { ws: snapHit.entry.ws } : {}),
+        }
+        : hit.entry;
+      return normalizePricingEntry(merged, {
         key: hit.key,
         source: catalog.source || 'litellm',
         fetchedAt: catalog.fetchedAt || 0,
@@ -241,24 +273,106 @@ export function ratesForProfile(profile, catalogEntry = null) {
   return { mode: 'auto', ...catalogEntry };
 }
 
-export function estimatePromptCost({ profile, usage = {}, webSearchCount = 0, catalogEntry = null } = {}) {
+const maxPosInt = (...values) => {
+  let best = 0;
+  for (const v of values) {
+    const n = Math.floor(Number(v));
+    if (Number.isFinite(n) && n > best) best = n;
+  }
+  return best;
+};
+
+export function extractCacheReadTokens(usage = null, timings = null, promptTokens = 0) {
+  let cached = maxPosInt(
+    usage?.prompt_tokens_details?.cached_tokens,
+    usage?.input_tokens_details?.cached_tokens,
+    usage?.cache_read_input_tokens,
+    usage?.prompt_cache_hit_tokens,
+    usage?.cached_tokens,
+    usage?.cachedContentTokenCount,
+    timings?.cache_n,
+  );
+  if (!cached && promptTokens > 0 && usage && Object.hasOwn(usage, 'prompt_cache_miss_tokens')) {
+    const miss = Math.floor(Number(usage.prompt_cache_miss_tokens));
+    if (Number.isFinite(miss) && miss >= 0 && miss < promptTokens) {
+      cached = promptTokens - miss;
+    }
+  }
+  if (promptTokens > 0 && cached > promptTokens) cached = promptTokens;
+  return cached;
+}
+
+export function extractCacheWriteTokens(usage = null) {
+  return maxPosInt(
+    usage?.cache_creation_input_tokens,
+    usage?.prompt_tokens_details?.cache_write_tokens,
+    usage?.input_tokens_details?.cache_write_tokens,
+  );
+}
+
+export function isDeepSeekDirect(profile) {
+  if (!profile) return false;
+  if (profile.provider === 'deepseek') return true;
+  if (profile.provider === 'cloud' && profile.endpoint) {
+    try {
+      const host = new URL(profile.endpoint).hostname.toLowerCase();
+      return host === 'api.deepseek.com' || host.endsWith('.deepseek.com');
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// DeepSeek API official UTC schedule:
+// Peak: Mon–Fri 01:00–04:00 UTC and 06:00–10:00 UTC.
+// Off-peak (50% discount): all other weekday hours + weekends (Sat/Sun UTC).
+export function isDeepSeekOffPeak(now = Date.now()) {
+  const date = new Date(now);
+  const day = date.getUTCDay();
+  if (day === 0 || day === 6) return true;
+  const hour = date.getUTCHours();
+  const isPeak = (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10);
+  return !isPeak;
+}
+
+export function timeOfDayPricingFor(profile, now = Date.now()) {
+  if (!isDeepSeekDirect(profile)) return null;
+  const offPeak = isDeepSeekOffPeak(now);
+  return {
+    provider: 'deepseek',
+    period: offPeak ? 'off-peak' : 'peak',
+    multiplier: offPeak ? 0.5 : 1,
+    label: offPeak ? 'Off-peak (−50%)' : 'Peak',
+  };
+}
+
+export function spendRecordKey(profile) {
+  return JSON.stringify([
+    String(profile?.id || ''),
+    String(profile?.provider || ''),
+    String(profile?.model || '').trim(),
+  ]);
+}
+
+export function estimatePromptCost({
+  profile,
+  usage = {},
+  timings = null,
+  webSearchCount = 0,
+  catalogEntry = null,
+  serviceTier = '',
+  now = Date.now(),
+} = {}) {
   const reportedCost = posNum(usage?.cost ?? usage?.total_cost);
   const rates = ratesForProfile(profile, catalogEntry);
 
   const promptTokens = Math.max(0, Math.floor(Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0)) || 0);
   const outputTokens = Math.max(0, Math.floor(Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0)) || 0);
-  const cacheReadTokens = Math.max(0, Math.floor(Number(
-    usage?.prompt_tokens_details?.cached_tokens
-    ?? usage?.cache_read_input_tokens
-    ?? usage?.prompt_cache_hit_tokens
-    ?? 0,
-  )) || 0);
-  const cacheWriteTokens = Math.max(0, Math.floor(Number(
-    usage?.cache_creation_input_tokens
-    ?? usage?.prompt_tokens_details?.cache_write_tokens
-    ?? 0,
-  )) || 0);
+  const cacheReadTokens = extractCacheReadTokens(usage, timings, promptTokens);
+  const cacheWriteTokens = extractCacheWriteTokens(usage);
   const searchUnits = Math.max(0, Math.floor(Number(webSearchCount || usage?.num_sources_used || 0)) || 0);
+  const cacheHitRate = promptTokens > 0 && cacheReadTokens > 0 ? cacheReadTokens / promptTokens : 0;
 
   // If provider reports exact billed cost (e.g. OpenRouter) and user is not overriding manually:
   if (reportedCost > 0 && profile?.pricingMode !== 'custom') {
@@ -269,6 +383,11 @@ export function estimatePromptCost({ profile, usage = {}, webSearchCount = 0, ca
       cacheWriteCost: 0,
       outputCost: 0,
       searchCost: 0,
+      cacheReadTokens,
+      cacheHitRate,
+      period: '',
+      multiplier: 1,
+      tier: String(serviceTier || usage?.service_tier || '').trim().toLowerCase(),
       source: 'provider',
       mode: 'provider',
       detail: 'Reported directly by provider',
@@ -277,30 +396,81 @@ export function estimatePromptCost({ profile, usage = {}, webSearchCount = 0, ca
   if (!rates) return null;
 
   const over200k = promptTokens > 200000;
-  const inRate = (over200k && rates.inputAbove200kPerToken) ? rates.inputAbove200kPerToken : rates.inputPerToken;
-  const outRate = (over200k && rates.outputAbove200kPerToken) ? rates.outputAbove200kPerToken : rates.outputPerToken;
-  const regularInputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
+  let inRate = (over200k && rates.inputAbove200kPerToken) ? rates.inputAbove200kPerToken : rates.inputPerToken;
+  let outRate = (over200k && rates.outputAbove200kPerToken) ? rates.outputAbove200kPerToken : rates.outputPerToken;
+  let cacheReadRate = (over200k && rates.cacheReadAbove200kPerToken)
+    ? rates.cacheReadAbove200kPerToken
+    : rates.cacheReadPerToken;
+  let cacheWriteRate = (over200k && rates.cacheWriteAbove200kPerToken)
+    ? rates.cacheWriteAbove200kPerToken
+    : rates.cacheWritePerToken;
+
+  const tier = String(serviceTier || usage?.service_tier || '').trim().toLowerCase();
+  let tierTag = '';
+  if (rates.mode === 'auto' && tier === 'flex') {
+    if (rates.inputFlexPerToken || rates.outputFlexPerToken || rates.cacheReadFlexPerToken) {
+      if (rates.inputFlexPerToken) inRate = rates.inputFlexPerToken;
+      if (rates.outputFlexPerToken) outRate = rates.outputFlexPerToken;
+      if (rates.cacheReadFlexPerToken) cacheReadRate = rates.cacheReadFlexPerToken;
+      tierTag = 'flex';
+    } else if (profile?.provider === 'openai') {
+      inRate *= 0.5;
+      outRate *= 0.5;
+      cacheReadRate *= 0.5;
+      tierTag = 'flex −50%';
+    }
+  } else if (rates.mode === 'auto' && tier === 'priority') {
+    if (rates.inputPriorityPerToken || rates.outputPriorityPerToken || rates.cacheReadPriorityPerToken) {
+      if (rates.inputPriorityPerToken) inRate = rates.inputPriorityPerToken;
+      if (rates.outputPriorityPerToken) outRate = rates.outputPriorityPerToken;
+      if (rates.cacheReadPriorityPerToken) cacheReadRate = rates.cacheReadPriorityPerToken;
+      tierTag = 'priority';
+    }
+  }
+
+  const timeSchedule = rates.mode === 'auto' ? timeOfDayPricingFor(profile, now) : null;
+  const multiplier = timeSchedule?.multiplier || 1;
+  if (multiplier !== 1) {
+    inRate *= multiplier;
+    outRate *= multiplier;
+    cacheReadRate *= multiplier;
+    cacheWriteRate *= multiplier;
+  }
+
+  let regularInputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens);
+  if (usage && Object.hasOwn(usage, 'prompt_cache_miss_tokens') && cacheReadTokens > 0) {
+    const miss = Math.floor(Number(usage.prompt_cache_miss_tokens));
+    if (Number.isFinite(miss) && miss >= 0 && miss + cacheReadTokens <= promptTokens + 1) {
+      regularInputTokens = Math.max(0, miss - cacheWriteTokens);
+    }
+  }
 
   const inputCost = regularInputTokens * inRate;
-  const cacheReadCost = cacheReadTokens > 0 && rates.cacheReadPerToken
-    ? cacheReadTokens * rates.cacheReadPerToken
+  const cacheReadCost = cacheReadTokens > 0 && cacheReadRate
+    ? cacheReadTokens * cacheReadRate
     : (cacheReadTokens > 0 ? cacheReadTokens * inRate : 0);
-  const cacheWriteCost = cacheWriteTokens > 0 && rates.cacheWritePerToken
-    ? cacheWriteTokens * rates.cacheWritePerToken
+  const cacheWriteCost = cacheWriteTokens > 0 && cacheWriteRate
+    ? cacheWriteTokens * cacheWriteRate
     : 0;
   const outputCost = outputTokens * outRate;
   // Only apply search surcharge if web search was actually used.
   const searchCost = searchUnits > 0 && rates.webSearchPerQuery
-    ? (searchUnits > 0 ? rates.webSearchPerQuery : 0)
+    ? rates.webSearchPerQuery
     : 0;
   const total = inputCost + cacheReadCost + cacheWriteCost + outputCost + searchCost;
 
   const parts = [];
   if (inputCost > 0) parts.push('Input ' + formatMoney(inputCost));
-  if (cacheReadTokens > 0 && cacheReadCost > 0) parts.push('Cache hit ' + formatMoney(cacheReadCost));
+  if (cacheReadTokens > 0 && cacheReadCost > 0) {
+    const pct = cacheHitRate > 0 ? ` (${Math.round(cacheHitRate * 100)}%)` : '';
+    parts.push('Cache hit ' + formatMoney(cacheReadCost) + pct);
+  }
   if (cacheWriteTokens > 0 && cacheWriteCost > 0) parts.push('Cache write ' + formatMoney(cacheWriteCost));
   if (outputCost > 0) parts.push('Output ' + formatMoney(outputCost));
   if (searchCost > 0) parts.push('Web search ' + formatMoney(searchCost));
+  if (timeSchedule?.period === 'off-peak') parts.push('off-peak −50%');
+  else if (timeSchedule?.period === 'peak') parts.push('peak');
+  if (tierTag) parts.push(tierTag);
   const suffix = rates.mode === 'custom' ? ' (custom)' : ' (auto)';
   return {
     total,
@@ -309,6 +479,11 @@ export function estimatePromptCost({ profile, usage = {}, webSearchCount = 0, ca
     cacheWriteCost,
     outputCost,
     searchCost,
+    cacheReadTokens,
+    cacheHitRate,
+    period: timeSchedule?.period || '',
+    multiplier,
+    tier,
     source: rates.source,
     mode: rates.mode,
     detail: (parts.length ? parts.join(' · ') : 'Estimated from rates') + suffix,
