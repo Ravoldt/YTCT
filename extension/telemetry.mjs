@@ -522,6 +522,16 @@ export function buildTelemetryReport({
       queries: toolsData.queries,
       sources: toolsData.sources,
     });
+  } else if (spec.webSearchCapable || pricingEntry?.supportsWebSearch || toolsData.webSearchUsed) {
+    const stateText = toolsData.webSearchUsed ? 'None returned' : (allowWebSearch ? 'None' : 'Off');
+    push({
+      key: 'web_sources',
+      label: 'Web searches & links',
+      shortLabel: 'Sources',
+      value: stateText,
+      shortValue: stateText,
+      tone: 'muted',
+    });
   }
 
   if (typeof response.serviceTier === 'string' && response.serviceTier.trim()) {
@@ -735,6 +745,15 @@ export function buildPrePromptTelemetry({
       tone: 'muted',
       placeholder: true,
     });
+    add({
+      key: 'web_sources',
+      label: 'Web searches & links',
+      shortLabel: 'Sources',
+      value: allowWebSearch ? '—' : 'Off',
+      shortValue: allowWebSearch ? '—' : 'Off',
+      tone: 'muted',
+      placeholder: true,
+    });
   }
   if (typeof sample?.serviceTier === 'string' && sample.serviceTier.trim()) {
     add({
@@ -825,6 +844,17 @@ export function buildPinnedPreviewItems({
         key: 'web_search',
         label: 'Web search',
         shortLabel: 'Search',
+        value: stateText,
+        shortValue: stateText,
+        tone: 'muted',
+        placeholder: true,
+      });
+    } else if (key === 'web_sources' && !spec.local && spec.webSearchCapable) {
+      const stateText = profile.allowWebSearch ? '—' : 'Off';
+      out.push({
+        key: 'web_sources',
+        label: 'Web searches & links',
+        shortLabel: 'Sources',
         value: stateText,
         shortValue: stateText,
         tone: 'muted',

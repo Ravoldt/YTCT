@@ -1,5 +1,5 @@
 import { CommentsView } from './comments-view.mjs';
-import { renderAnswer } from './answer-view.mjs';
+import { extractCitedCommentIds, extractCitedCommentPairs, renderAnswer } from './answer-view.mjs';
 import { askOllama, loadedModel } from './ollama.mjs';
 import { askRemote, messageTokens } from './remote.mjs';
 import { normalizeEntry, normalizeTranscript } from './export-entry.mjs';
@@ -38,6 +38,8 @@ const expandAskBtn = byId('expand-ask');
 const expandAskPath = byId('expand-ask-path');
 const footerEl = document.querySelector('footer');
 const chat = byId('chat');
+const askHistoryBtn = byId('ask-history-btn');
+const askHistoryPanel = byId('ask-history-panel');
 const config = byId('settings-form');
 const dialog = byId('settings');
 const pending = new Map();
@@ -118,6 +120,11 @@ let settingsTab = 'general';
 let history = [];
 let historyDestination = '';
 let historyHasTranscript = false;
+let askHistory = [];
+let askHistoryOpen = false;
+let askHistoryScope = 'current';
+let activeConversationId = '';
+let activeConversationTurns = [];
 const approvedModels = new Set();
 let closing = false;
 let reconnect;
@@ -148,7 +155,19 @@ const viewer = new CommentsView({
 });
 const actions = {
   seek: (seconds) => tab('seek', { seconds }),
-  jump(id) { if (!viewer.jump(id)) notice('That comment is unavailable in the current export.'); },
+  jump(id) {
+    const hadFilters = countActiveFilters(searchFilters) > 0 || searchIsRegex || !!query.value.trim();
+    if (!viewer.jump(id)) {
+      notice('That comment is unavailable in the current export.');
+      return;
+    }
+    if (hadFilters && !viewer.query && countActiveFilters(viewer.filters) === 0) {
+      searchFilters = defaultFilters();
+      searchIsRegex = false;
+      query.value = '';
+      updateSearchUi();
+    }
+  },
 };
 
 function notice(text) {
@@ -239,6 +258,9 @@ function clearChat() {
   history = [];
   historyDestination = '';
   historyHasTranscript = false;
+  activeConversationId = '';
+  activeConversationTurns = [];
+  setAskHistoryOpen(false);
   chat.replaceChildren();
   resetVideoCost();
   clearTelemetry();
@@ -960,7 +982,10 @@ function setMode(next) {
   searchStrengthEl.hidden = ai;
   filterDrawer.hidden = ai || !filterDrawerOpen;
   telemetryToggleBtn.hidden = !ai;
-  if (!ai) telemetryDrawerOpen = false;
+  if (!ai) {
+    telemetryDrawerOpen = false;
+    setAskHistoryOpen(false);
+  }
   telemetryDrawer.hidden = !ai || !telemetryDrawerOpen;
   askField.hidden = !ai;
   byId('send').hidden = !ai;
@@ -1066,11 +1091,15 @@ function resetView(info) {
   history = [];
   historyDestination = '';
   historyHasTranscript = false;
+  activeConversationId = '';
+  activeConversationTurns = [];
+  setAskHistoryOpen(false);
   chat.replaceChildren();
   telemetryDrawerOpen = false;
   confirmedPartialKey = '';
   videoCost = { key: info?.key || '', total: 0, prompts: 0 };
   clearTelemetry();
+  renderAskHistoryButton();
   notice('');
   viewer.reset(info?.key || '');
   state = info ? { ...info, entry: null } : null;
@@ -1175,8 +1204,424 @@ function bubble(role, content = '') {
   return node;
 }
 
+function linksForEntry() {
+  if (!state?.key) return { key: '', duration: 0, comments: new Map(), authors: new Map() };
+  if (!state.entry) return { key: state.key, duration: 0, comments: new Map(), authors: new Map() };
+  const duration = state.entry.snapshot?.metadata?.lengthSeconds || 0;
+  return YTCT.citationLinks(state.key, duration, YTCT.commentRows(state.entry));
+}
+
 function linksForTurn(turn) {
-  return { key: state.key, duration: turn.duration, comments: new Map(turn.comments || []), authors: new Map(turn.authors || []) };
+  const base = linksForEntry();
+  const comments = new Map(base.comments);
+  for (const [ref, id] of turn?.comments || []) comments.set(ref, id);
+  const authors = new Map(base.authors);
+  for (const [author, href] of turn?.authors || []) authors.set(author, href);
+  return { key: state?.key || '', duration: turn?.duration || base.duration, comments, authors };
+}
+
+function appendBubbleMeta(node, meta = null) {
+  if (!node || !meta) return;
+  const parts = [];
+  const modelLabel = String(meta.profileLabel || meta.model || '').trim();
+  if (modelLabel) parts.push(modelLabel);
+  const items = Array.isArray(meta.telemetry?.items) ? meta.telemetry.items : [];
+  const byKey = new Map(items.map((item) => [item.key, item]));
+  if (byKey.get('cost')?.shortValue) parts.push(byKey.get('cost').shortValue);
+  if (byKey.get('speed')?.shortValue) parts.push(byKey.get('speed').shortValue);
+  if (byKey.get('total_time')?.shortValue) parts.push(byKey.get('total_time').shortValue);
+  if (!parts.length) return;
+  const bar = document.createElement('div');
+  bar.className = 'bubble-meta';
+  bar.textContent = parts.join(' · ');
+  node.append(bar);
+}
+
+function formatHistoryTime(ts) {
+  const date = new Date(Number(ts) || Date.now());
+  if (!Number.isFinite(date.getTime())) return '';
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  if (sameDay) return 'Today ' + date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleString([], {
+    ...(sameYear ? {} : { year: 'numeric' }),
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function renderAskHistoryButton() {
+  if (!askHistoryBtn) return;
+  const currentKey = state?.key || '';
+  const forCurrent = currentKey ? askHistory.filter((c) => c.key === currentKey).length : 0;
+  askHistoryBtn.classList.toggle('has-history', forCurrent > 0);
+  askHistoryBtn.setAttribute('aria-expanded', String(askHistoryOpen));
+  const kind = currentKey.startsWith('post:') ? 'post' : 'video';
+  askHistoryBtn.title = forCurrent > 0
+    ? `Past answers & telemetry (${forCurrent} for this ${kind})`
+    : 'Past answers & telemetry';
+}
+
+function setAskHistoryOpen(open) {
+  askHistoryOpen = !!open;
+  if (askHistoryPanel) askHistoryPanel.hidden = !askHistoryOpen;
+  chat.hidden = askHistoryOpen;
+  renderAskHistoryButton();
+  if (askHistoryOpen) renderAskHistoryPanel();
+}
+
+async function loadAskHistory() {
+  try {
+    const list = await worker('ask-history', { action: 'list' });
+    askHistory = Array.isArray(list) ? list : [];
+  } catch {
+    askHistory = [];
+  }
+  renderAskHistoryButton();
+  if (askHistoryOpen) renderAskHistoryPanel();
+}
+
+async function persistActiveConversation() {
+  if (!state?.key || !activeConversationTurns.length) return;
+  if (!activeConversationId) {
+    activeConversationId = 'conv-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+  }
+  const conversation = {
+    id: activeConversationId,
+    key: state.key,
+    title: state.title || state.entry?.snapshot?.metadata?.title || '',
+    createdAt: activeConversationTurns[0]?.timestamp || Date.now(),
+    updatedAt: activeConversationTurns.at(-1)?.timestamp || Date.now(),
+    shareTranscript: historyHasTranscript,
+    turns: activeConversationTurns,
+  };
+  try {
+    const list = await worker('ask-history', { action: 'save', conversation });
+    if (Array.isArray(list)) askHistory = list;
+  } catch {}
+  renderAskHistoryButton();
+  if (askHistoryOpen) renderAskHistoryPanel();
+}
+
+function loadPastConversation(conv) {
+  if (!conv || !state?.key || conv.key !== state.key) return;
+  stopAsking();
+  setAskHistoryOpen(false);
+  activeConversationId = conv.id;
+  activeConversationTurns = (conv.turns || []).map((t) => ({ ...t }));
+  history = [];
+  chat.replaceChildren();
+  const profile = activeLlm();
+  historyDestination = destinationOf(profile);
+  historyHasTranscript = settings.shareTranscript && state.key.startsWith('video:');
+  let loadedCostTotal = 0;
+  let loadedCostPrompts = 0;
+  const allCitedIds = [];
+  for (const turn of activeConversationTurns) {
+    if (turn.question) {
+      history.push({ role: 'user', content: turn.question });
+      bubble('user', turn.question);
+    }
+    if (turn.answer) {
+      const turnLinks = linksForTurn(turn);
+      history.push({
+        role: 'assistant',
+        content: turn.answer,
+        duration: turnLinks.duration,
+        comments: turn.comments || [],
+        authors: turn.authors || [],
+        model: turn.model || '',
+        profileLabel: turn.profileLabel || turn.model || '',
+        telemetry: turn.telemetry || null,
+      });
+      const node = bubble('assistant');
+      renderAnswer(node, turn.answer, turnLinks, actions);
+      appendBubbleMeta(node, turn);
+      allCitedIds.push(...extractCitedCommentIds(turn.answer, turnLinks));
+    }
+    if (turn.telemetry?.costInfo?.total > 0) {
+      loadedCostTotal = Number((loadedCostTotal + turn.telemetry.costInfo.total).toFixed(8));
+      loadedCostPrompts += 1;
+    }
+  }
+  if (allCitedIds.length) viewer.ensureCommentsLoaded(allCitedIds);
+  videoCost = { key: state.key, total: loadedCostTotal, prompts: loadedCostPrompts };
+  const lastTurn = activeConversationTurns.at(-1);
+  if (lastTurn?.telemetry?.items?.length) {
+    lastTelemetry = lastTurn.telemetry;
+    renderTelemetry();
+  } else {
+    syncPrePromptTelemetry();
+    renderTelemetry();
+  }
+  chat.scrollTop = chat.scrollHeight;
+  chrome.storage.session.set({
+    ['chat:' + tabId]: {
+      pageId: state.pageId,
+      key: state.key,
+      destination: historyDestination,
+      shareTranscript: historyHasTranscript,
+      conversationId: activeConversationId,
+      turns: activeConversationTurns,
+      history,
+    },
+  }).catch(() => {});
+  updateComposer();
+}
+
+function renderAskHistoryPanel() {
+  if (!askHistoryPanel) return;
+  askHistoryPanel.replaceChildren();
+  const currentKey = state?.key || '';
+  const kindLabel = currentKey.startsWith('post:') ? 'This post' : 'This video';
+  const currentList = currentKey ? askHistory.filter((c) => c.key === currentKey) : [];
+  const allList = askHistory;
+  if (askHistoryScope === 'current' && !currentKey) askHistoryScope = 'all';
+  const shown = askHistoryScope === 'current' ? currentList : allList;
+
+  const head = document.createElement('div');
+  head.className = 'history-head';
+  const tabs = document.createElement('div');
+  tabs.className = 'history-tabs';
+  tabs.setAttribute('role', 'group');
+  tabs.setAttribute('aria-label', 'History filter');
+  const curTab = document.createElement('button');
+  curTab.type = 'button';
+  curTab.textContent = `${kindLabel} (${currentList.length})`;
+  curTab.setAttribute('aria-pressed', String(askHistoryScope === 'current'));
+  curTab.disabled = !currentKey;
+  curTab.addEventListener('click', () => { askHistoryScope = 'current'; renderAskHistoryPanel(); });
+  const allTab = document.createElement('button');
+  allTab.type = 'button';
+  allTab.textContent = `All (${allList.length})`;
+  allTab.setAttribute('aria-pressed', String(askHistoryScope === 'all'));
+  allTab.addEventListener('click', () => { askHistoryScope = 'all'; renderAskHistoryPanel(); });
+  tabs.append(curTab, allTab);
+
+  const headActions = document.createElement('div');
+  headActions.className = 'history-head-actions';
+  if (shown.length) {
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'link-btn';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', async () => {
+      const targetMsg = askHistoryScope === 'current'
+        ? `Clear saved Ask history for ${kindLabel.toLowerCase()}?`
+        : 'Clear all saved Ask history across all videos and posts?';
+      if (!window.confirm(targetMsg)) return;
+      try {
+        const list = await worker('ask-history', {
+          action: 'clear',
+          key: askHistoryScope === 'current' ? currentKey : '',
+        });
+        askHistory = Array.isArray(list) ? list : [];
+        renderAskHistoryButton();
+        renderAskHistoryPanel();
+      } catch (err) { notice(err.message); }
+    });
+    headActions.append(clearBtn);
+  }
+  const doneBtn = document.createElement('button');
+  doneBtn.type = 'button';
+  doneBtn.className = 'link-btn';
+  doneBtn.textContent = 'Back';
+  doneBtn.addEventListener('click', () => setAskHistoryOpen(false));
+  headActions.append(doneBtn);
+  head.append(tabs, headActions);
+  askHistoryPanel.append(head);
+
+  if (!shown.length) {
+    const empty = document.createElement('div');
+    empty.className = 'history-empty';
+    empty.textContent = askHistoryScope === 'current'
+      ? `No past Ask conversations logged for ${kindLabel.toLowerCase()} yet.`
+      : 'No past Ask conversations logged yet.';
+    askHistoryPanel.append(empty);
+    return;
+  }
+
+  const compareKeys = ['input_tokens', 'cache_read', 'output_tokens', 'reasoning_tokens', 'total_tokens', 'speed', 'total_time', 'cost', 'web_search'];
+
+  for (const conv of shown) {
+    const card = document.createElement('article');
+    card.className = 'history-card';
+
+    if (askHistoryScope === 'all' && conv.title) {
+      const vTitle = document.createElement('div');
+      vTitle.className = 'history-video-title';
+      vTitle.textContent = conv.title;
+      vTitle.title = conv.title;
+      card.append(vTitle);
+    }
+
+    const firstQ = conv.turns[0]?.question || '(Conversation)';
+    const qEl = document.createElement('div');
+    qEl.className = 'history-question';
+    qEl.textContent = firstQ;
+    qEl.title = firstQ;
+    card.append(qEl);
+
+    const sub = document.createElement('div');
+    sub.className = 'history-sub';
+    const models = [...new Set(conv.turns.map((t) => t.profileLabel || t.model).filter(Boolean))];
+    for (const m of models.slice(0, 3)) {
+      const tag = document.createElement('span');
+      tag.className = 'history-model-tag';
+      tag.textContent = m;
+      tag.title = m;
+      sub.append(tag);
+    }
+    const turnCount = conv.turns.length;
+    const metaText = document.createElement('span');
+    metaText.textContent = `${turnCount} ${turnCount === 1 ? 'turn' : 'turns'} · ${formatHistoryTime(conv.updatedAt)}`;
+    sub.append(metaText);
+    card.append(sub);
+
+    // Compact telemetry comparison strip (latest turn)
+    const latestTurn = conv.turns.at(-1);
+    const tItems = Array.isArray(latestTurn?.telemetry?.items) ? latestTurn.telemetry.items : [];
+    const byKey = new Map(tItems.map((item) => [item.key, item]));
+    const metricChips = [];
+    for (const key of compareKeys) {
+      const item = byKey.get(key);
+      if (!item || !item.shortValue || item.shortValue === '—' || item.shortValue === 'Off' || item.shortValue === 'Not used') continue;
+      metricChips.push(item);
+    }
+    if (metricChips.length) {
+      const metricsRow = document.createElement('div');
+      metricsRow.className = 'history-metrics';
+      for (const item of metricChips) {
+        const chip = document.createElement('span');
+        chip.className = 'history-metric-chip' + (item.tone === 'accent' ? ' accent' : '');
+        chip.title = item.detail ? `${item.label}: ${item.value} (${item.detail})` : `${item.label}: ${item.value}`;
+        chip.append(item.shortLabel + ' ');
+        const strong = document.createElement('strong');
+        strong.textContent = item.shortValue;
+        chip.append(strong);
+        metricsRow.append(chip);
+      }
+      card.append(metricsRow);
+    }
+
+    // Expandable full answers & per-turn telemetry details
+    const details = document.createElement('details');
+    details.className = 'history-details';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Answers & full telemetry';
+    details.append(summary);
+    const turnsWrap = document.createElement('div');
+    turnsWrap.className = 'history-turns';
+    for (const turn of conv.turns) {
+      const turnEl = document.createElement('div');
+      turnEl.className = 'history-turn';
+      const tHead = document.createElement('div');
+      tHead.className = 'history-sub';
+      if (turn.profileLabel || turn.model) {
+        const mTag = document.createElement('span');
+        mTag.className = 'history-model-tag';
+        mTag.textContent = turn.profileLabel || turn.model;
+        tHead.append(mTag);
+      }
+      const tsSpan = document.createElement('span');
+      tsSpan.textContent = formatHistoryTime(turn.timestamp);
+      tHead.append(tsSpan);
+      turnEl.append(tHead);
+
+      if (turn.question) {
+        const tq = document.createElement('div');
+        tq.className = 'history-turn-q';
+        tq.textContent = turn.question;
+        turnEl.append(tq);
+      }
+      if (turn.answer) {
+        const ta = document.createElement('div');
+        ta.className = 'history-turn-a';
+        const turnLinks = conv.key === currentKey
+          ? linksForTurn(turn)
+          : { key: conv.key, duration: turn.duration || 0, comments: new Map(), authors: new Map() };
+        renderAnswer(ta, turn.answer, turnLinks, actions);
+        turnEl.append(ta);
+      }
+      const turnItems = Array.isArray(turn.telemetry?.items) ? turn.telemetry.items : [];
+      if (turnItems.length) {
+        const table = document.createElement('div');
+        table.className = 'history-turn-table';
+        for (const item of turnItems) {
+          const stat = document.createElement('div');
+          stat.className = 'history-turn-stat';
+          const lbl = document.createElement('span');
+          lbl.textContent = item.shortLabel;
+          const val = document.createElement('strong');
+          val.textContent = item.value;
+          val.title = item.detail ? `${item.value} — ${item.detail}` : item.value;
+          stat.append(lbl, val);
+          table.append(stat);
+        }
+        turnEl.append(table);
+        const srcItem = turnItems.find((i) => i.sources?.length);
+        if (srcItem) {
+          const pills = document.createElement('div');
+          pills.className = 'telemetry-source-pills';
+          for (const src of srcItem.sources) {
+            const chip = document.createElement('a');
+            chip.className = 'source-link-chip';
+            chip.href = src.url;
+            chip.target = '_blank';
+            chip.rel = 'noopener noreferrer';
+            chip.title = src.title;
+            const sLbl = document.createElement('span');
+            sLbl.textContent = src.host || src.title;
+            chip.append(sLbl, makeExternalIcon());
+            pills.append(chip);
+          }
+          turnEl.append(pills);
+        }
+      }
+      turnsWrap.append(turnEl);
+    }
+    details.append(turnsWrap);
+    card.append(details);
+
+    const cardActions = document.createElement('div');
+    cardActions.className = 'history-card-actions';
+    if (conv.key === currentKey) {
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'pill' + (conv.id === activeConversationId ? '' : ' primary');
+      loadBtn.textContent = conv.id === activeConversationId ? 'Loaded' : 'Load & continue';
+      loadBtn.disabled = conv.id === activeConversationId && history.length > 0;
+      loadBtn.addEventListener('click', () => loadPastConversation(conv));
+      cardActions.append(loadBtn);
+    } else {
+      const spacer = document.createElement('span');
+      spacer.className = 'history-sub';
+      spacer.textContent = 'Different page';
+      cardActions.append(spacer);
+    }
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'link-btn';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', async () => {
+      try {
+        const list = await worker('ask-history', { action: 'delete', id: conv.id });
+        askHistory = Array.isArray(list) ? list : [];
+        if (activeConversationId === conv.id) activeConversationId = '';
+        renderAskHistoryButton();
+        renderAskHistoryPanel();
+      } catch (err) { notice(err.message); }
+    });
+    cardActions.append(delBtn);
+    card.append(cardActions);
+
+    askHistoryPanel.append(card);
+  }
 }
 
 async function preparePage(current) {
@@ -1196,15 +1641,29 @@ async function preparePage(current) {
     await loadLlmConfig();
     const { ['chat:' + tabId]: saved } = await chrome.storage.session.get('chat:' + tabId);
     if (state === current && saved?.pageId === current.pageId && saved.key === current.key
-      && saved.destination && saved.destination === destinationOf(activeLlm())
-      && saved.shareTranscript === (settings.shareTranscript && current.key.startsWith('video:'))
-      && Array.isArray(saved.history) && !history.length && !job) {
-      historyDestination = saved.destination;
-      historyHasTranscript = saved.shareTranscript;
+      && Array.isArray(saved.history) && saved.history.length && !history.length && !job) {
+      historyDestination = saved.destination || destinationOf(activeLlm());
+      historyHasTranscript = !!saved.shareTranscript;
+      activeConversationId = saved.conversationId || '';
+      activeConversationTurns = Array.isArray(saved.turns) ? saved.turns : [];
       history = saved.history;
+      const cited = [];
       for (const turn of history) {
-        if (turn.role === 'assistant') renderAnswer(bubble('assistant'), turn.content, linksForTurn(turn), actions);
-        else bubble('user', turn.content);
+        if (turn.role === 'assistant') {
+          const turnLinks = linksForTurn(turn);
+          const node = bubble('assistant');
+          renderAnswer(node, turn.content, turnLinks, actions);
+          appendBubbleMeta(node, turn);
+          cited.push(...extractCitedCommentIds(turn.content, turnLinks));
+        } else {
+          bubble('user', turn.content);
+        }
+      }
+      if (cited.length) viewer.ensureCommentsLoaded(cited);
+      const lastSavedTelemetry = activeConversationTurns.at(-1)?.telemetry;
+      if (lastSavedTelemetry?.items?.length) {
+        lastTelemetry = lastSavedTelemetry;
+        renderTelemetry();
       }
     }
     if (state === current && !current.entry) viewer.showEmpty('Use Collect to load comments from this YouTube page.');
@@ -1860,7 +2319,7 @@ async function confirmSharing(profile, includeTranscript, signal) {
   const key = modelApprovalKey(profile);
   if (approvedModels.has(key)) return true;
   const endpoint = endpointUrl(profile.endpoint);
-  const text = 'Send to ' + canonicalEndpoint(profile.endpoint) + ' (' + profile.model + ')? Ask sends your question, earlier turns for this profile, and source details such as the YouTube link, commenter names, and comment text, including from loaded exports.'
+  const text = 'Send to ' + canonicalEndpoint(profile.endpoint) + ' (' + profile.model + ')? Ask sends your question, earlier turns in this chat, and source details such as the YouTube link, commenter names, and comment text, including from loaded exports.'
     + (includeTranscript ? ' It may include video captions.' : '')
     + (profile.provider === 'ollama' ? ' It may include a thumbnail or post images.' : '')
     + (isLoopback(endpoint) ? ' Your local server may forward requests to a cloud model.' : ' The provider handles the request under its own terms.')
@@ -1955,12 +2414,10 @@ async function ask(question) {
     signal.throwIfAborted();
     if (!await confirmSharing(profile, includeTranscript, signal)) return;
     signal.throwIfAborted();
-    if (historyDestination !== destination || historyHasTranscript !== includeTranscript) {
-      history = [];
-      chat.replaceChildren();
-      historyDestination = destination;
-      historyHasTranscript = includeTranscript;
-    }
+    if (askHistoryOpen) setAskHistoryOpen(false);
+    // Keep existing/resumed chat turns even if the user switched models to continue a conversation.
+    historyDestination = destination;
+    historyHasTranscript = includeTranscript;
     // On prompt send, ensure pricing/output-limit data is < 1 hour old (never background-polled).
     const isLocalProvider = providerSpec(profile.provider).local;
     let pricingEntry = null;
@@ -2062,24 +2519,10 @@ async function ask(question) {
     links = response.context.links;
     latest = response.content;
     display();
-    const citations = [...links.comments].filter(([ref]) => latest.includes(ref));
-    history.push({ role: 'user', content: question }, {
-      role: 'assistant', content: latest,
-      duration: links.duration, comments: citations.slice(0, 300),
-      authors: [...links.authors].filter(([author]) => latest.toLowerCase().includes('@' + author)).slice(0, 300)
-    });
-    history = history.slice(-40);
-    success = true;
-    await chrome.storage.session.set({
-      ['chat:' + tabId]: { pageId: current.pageId, key: current.key, destination, shareTranscript: includeTranscript, history },
-    }).catch(() => { });
-    if (!isCurrent()) return;
-    const scope = [];
-    if (response.context.truncated) scope.push(response.context.included.toLocaleString() + ' of ' + response.context.total.toLocaleString() + ' source rows sent');
-    if (response.context.transcriptTruncated) scope.push('Transcript shortened to fit');
-    if (response.context.trimmed) scope.push('Older chat turns omitted from the prompt');
-    if (response.metrics?.done_reason === 'length') scope.push('Answer reached the output limit');
-    if (scope.length) bubble('note', scope.join(' · '));
+    const citations = extractCitedCommentPairs(latest, links);
+    const citedIds = extractCitedCommentIds(latest, links);
+    if (citedIds.length) viewer.ensureCommentsLoaded(citedIds);
+    const authoredList = [...links.authors].filter(([author]) => latest.toLowerCase().includes('@' + author)).slice(0, 300);
     // Synthesize estimated prompt/output counts only when provider omitted usage completely.
     const enrichedResponse = {
       ...response,
@@ -2095,6 +2538,56 @@ async function ask(question) {
       resident: acquired.resident,
       pricingEntry,
     });
+    const turnModel = response.model || profile.model || '';
+    const turnProfileLabel = profile.label || turnModel;
+    const turnRecord = {
+      id: 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      timestamp: Date.now(),
+      question,
+      answer: latest,
+      provider: profile.provider || '',
+      model: turnModel,
+      profileId: profile.id || '',
+      profileLabel: turnProfileLabel,
+      duration: links.duration || 0,
+      comments: citations.slice(0, 300),
+      authors: authoredList,
+      telemetry: lastTelemetry,
+    };
+    appendBubbleMeta(answerNode, turnRecord);
+    activeConversationTurns.push(turnRecord);
+    activeConversationTurns = activeConversationTurns.slice(-40);
+    history.push({ role: 'user', content: question }, {
+      role: 'assistant',
+      content: latest,
+      duration: links.duration,
+      comments: citations.slice(0, 300),
+      authors: authoredList,
+      model: turnModel,
+      profileLabel: turnProfileLabel,
+      telemetry: lastTelemetry,
+    });
+    history = history.slice(-40);
+    success = true;
+    await persistActiveConversation();
+    await chrome.storage.session.set({
+      ['chat:' + tabId]: {
+        pageId: current.pageId,
+        key: current.key,
+        destination,
+        shareTranscript: includeTranscript,
+        conversationId: activeConversationId,
+        turns: activeConversationTurns,
+        history,
+      },
+    }).catch(() => { });
+    if (!isCurrent()) return;
+    const scope = [];
+    if (response.context.truncated) scope.push(response.context.included.toLocaleString() + ' of ' + response.context.total.toLocaleString() + ' source rows sent');
+    if (response.context.transcriptTruncated) scope.push('Transcript shortened to fit');
+    if (response.context.trimmed) scope.push('Older chat turns omitted from the prompt');
+    if (response.metrics?.done_reason === 'length') scope.push('Answer reached the output limit');
+    if (scope.length) bubble('note', scope.join(' · '));
     if (profile.provider === 'ollama') {
       const model = await loadedModel(profile.model).catch(() => acquired.resident);
       if (isCurrent()) {
@@ -2106,6 +2599,8 @@ async function ask(question) {
           pricingEntry: null,
           recordSpend: false,
         });
+        turnRecord.telemetry = lastTelemetry;
+        await persistActiveConversation();
       }
     }
     status('Ready');
@@ -3564,6 +4059,10 @@ byId('clear-indexed-comments').addEventListener('click', clearIndexedComments);
 byId('clear-downloaded-models').addEventListener('click', clearDownloadedModels);
 byId('collect').addEventListener('click', () => collect());
 byId('clear-chat').addEventListener('click', () => { clearChat(); });
+askHistoryBtn?.addEventListener('click', () => {
+  askHistoryScope = state?.key ? 'current' : 'all';
+  setAskHistoryOpen(!askHistoryOpen);
+});
 telemetryToggleBtn.addEventListener('click', () => {
   telemetryDrawerOpen = !telemetryDrawerOpen;
   renderTelemetry();
@@ -3903,9 +4402,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
       for (const k of changes.approvedLlmDestinations.newValue) approvedModels.add(k);
     }
   }
+  if (changes.askHistory?.newValue) {
+    askHistory = Array.isArray(changes.askHistory.newValue) ? changes.askHistory.newValue : [];
+    renderAskHistoryButton();
+    if (askHistoryOpen) renderAskHistoryPanel();
+  }
   if (changes.llmConfig?.newValue) loadLlmConfig();
 });
-chrome.tabs.onUpdated.addListener((id, change) => { if (id === tabId && change.status === 'complete') connect(); });
+chrome.tabs.onUpdated.addListener((id, change, tabInfo) => {
+  if (id !== tabId || change.status !== 'complete') return;
+  if (!tabInfo?.url || !YTCT.isMediaSource(YTCT.sourceKey(tabInfo.url))) {
+    window.close();
+    return;
+  }
+  connect();
+});
 chrome.tabs.onRemoved.addListener((id) => { if (id === tabId) window.close(); });
 window.addEventListener('pagehide', () => {
   closing = true;
@@ -3935,8 +4446,10 @@ if (tabId > 0) {
   loadTelemetryCache();
   loadLlmSpend();
   loadApprovedModels();
+  loadAskHistory();
   loadLlmConfig();
 } else {
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (active?.id && YTCT.isMediaSource(YTCT.sourceKey(active.url))) location.replace('sidepanel.html?tab=' + active.id);
+  else window.close();
 }

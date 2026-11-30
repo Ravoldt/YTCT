@@ -125,13 +125,23 @@
     <div class="ask-bar">
       <h2 id="ai-heading">Ask LLM</h2>
       <span id="ai-status" role="status">Ready</span>
-      <button id="clear-chat" class="pill" type="button" title="Clear this conversation">Clear chat</button>
+      <div class="ask-bar-actions">
+        <button id="ask-history-btn" class="icon ask-history-btn" type="button" title="Past answers &amp; telemetry"
+          aria-label="Past answers and telemetry" aria-expanded="false" aria-controls="ask-history-panel">
+          <svg viewBox="0 0 24 24" stroke-width="1.75" aria-hidden="true">
+            <path d="M3.5 12A8.5 8.5 0 1 0 6 6L3.5 8.5" />
+            <path d="M3.5 4v4.5H8m3.7-.5v5l3 2.75" />
+          </svg>
+        </button>
+        <button id="clear-chat" class="pill" type="button" title="Clear this conversation">Clear chat</button>
+      </div>
     </div>
     <div id="telemetry-strip" class="telemetry-strip" hidden>
       <div id="telemetry-pinned-grid" class="telemetry-pinned-grid"></div>
       <div id="telemetry-pinned-sources" class="telemetry-pinned-sources" hidden></div>
     </div>
     <div id="chat" class="chat" role="log" tabindex="0" aria-label="Chat"></div>
+    <div id="ask-history-panel" class="ask-history-panel" aria-label="Past Ask answers and telemetry" hidden></div>
     <div id="confirm" class="confirm" hidden>
       <p id="confirm-description"></p>
       <button id="confirm-load" class="pill primary" type="button">Accept &amp; send</button>
@@ -168,9 +178,9 @@
           Search
         </button>
         <button id="ai-mode" type="button" aria-pressed="false" aria-label="Ask LLM">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
+          <svg viewBox="0 0 24 24" stroke-width="1.5" aria-hidden="true">
             <path d="M13 3H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2v4l4-4h6a2 2 0 0 0 2-2v-3M7 8h5m-5 4h8" />
-            <path class="spark" d="m19 2 1.2 3.3L23.5 6.5l-3.3 1.2L19 11l-1.2-3.3L14.5 6.5l3.3-1.2L19 2z" />
+            <path class="spark" d="m19 .5 1.2 3.3L23.5 5l-3.3 1.2L19 9.5l-1.2-3.3L14.5 5l3.3-1.2z" />
           </svg>
           <span id="ai-mode-label">Ask LLM</span>
         </button>

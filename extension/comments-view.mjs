@@ -168,6 +168,106 @@ export class CommentsView {
     });
     this.breakSyncOnScroll();
     this.watchResize();
+    this.watchAutoLoad();
+  }
+
+  watchAutoLoad() {
+    this.autoLoadFrame = 0;
+    const onScroll = () => {
+      if (!this.visible?.length) return;
+      if (typeof requestAnimationFrame === 'function') {
+        if (this.autoLoadFrame) return;
+        this.autoLoadFrame = requestAnimationFrame(() => {
+          this.autoLoadFrame = 0;
+          this.checkAutoLoad();
+        });
+      } else {
+        this.checkAutoLoad();
+      }
+    };
+    this.list.addEventListener('scroll', onScroll, { passive: true });
+  }
+
+  checkAutoLoad() {
+    if (!this.entry || !this.visible?.length) return false;
+    const threshold = 300;
+    let loaded = false;
+    if (this.last < this.visible.length) {
+      const remainingBottom = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight;
+      if (remainingBottom <= threshold) {
+        loaded = this.loadMoreBottom() || loaded;
+      }
+    }
+    if (this.first > 0 && this.list.scrollTop <= threshold && performance.now() >= (this.scrollGuard || 0)) {
+      loaded = this.loadMoreTop() || loaded;
+    }
+    return loaded;
+  }
+
+  loadMoreBottom(count = PAGE_SIZE) {
+    if (!this.visible?.length || this.last >= this.visible.length) return false;
+    const start = this.last;
+    const end = Math.min(this.visible.length, start + Math.max(1, count));
+    if (end <= start) return false;
+    this.last = end;
+    const fragment = document.createDocumentFragment();
+    for (const item of this.visible.slice(start, end)) {
+      fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
+    }
+    this.list.append(fragment);
+    this.updateMarks();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
+    }
+    return true;
+  }
+
+  loadMoreTop(count = PAGE_SIZE) {
+    if (!this.visible?.length || this.first <= 0) return false;
+    const end = this.first;
+    const start = Math.max(0, end - Math.max(1, count));
+    if (start >= end) return false;
+    this.first = start;
+    const prevHeight = this.list.scrollHeight;
+    const prevTop = this.list.scrollTop;
+    const fragment = document.createDocumentFragment();
+    for (const item of this.visible.slice(start, end)) {
+      fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
+    }
+    this.holdScroll();
+    this.list.prepend(fragment);
+    this.updateMarks();
+    const addedHeight = this.list.scrollHeight - prevHeight;
+    if (addedHeight > 0) this.list.scrollTop = prevTop + addedHeight;
+    this.expectedScrollTop = this.list.scrollTop;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
+    }
+    return true;
+  }
+
+  // Ensures comments cited in an Ask answer are loaded in the side panel (not hidden past the current window).
+  ensureCommentsLoaded(ids) {
+    if (!Array.isArray(ids) || !ids.length || !this.visible?.length) return false;
+    const threadsOf = (item) => (item.kind === 'stack' ? item.threads : [item.thread]);
+    let targetLast = this.last;
+    let targetFirst = this.first;
+    const maxExpand = 250;
+    for (const id of ids) {
+      if (!this.byId.has(id) || this.nodes.has(id)) continue;
+      const root = this.owners.get(id);
+      const index = this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
+      if (index < 0) continue;
+      if (index >= this.last && index < this.last + maxExpand) {
+        targetLast = Math.max(targetLast, Math.min(this.visible.length, index + 6));
+      } else if (index < this.first && this.first - index <= maxExpand) {
+        targetFirst = Math.min(targetFirst, Math.max(0, index - 4));
+      }
+    }
+    let changed = false;
+    if (targetLast > this.last) changed = this.loadMoreBottom(targetLast - this.last) || changed;
+    if (targetFirst < this.first) changed = this.loadMoreTop(this.first - targetFirst) || changed;
+    return changed;
   }
 
   watchResize() {
@@ -613,6 +713,10 @@ export class CommentsView {
     if (index < 0 && citation) {
       this.timestampOnly.checked = false;
       this.query = '';
+      this.isRegex = false;
+      this.filters = defaultFilters();
+      this.regexHitIds = null;
+      this.semanticScores = null;
       this.updatePlayhead();
       this.filter();
       index = this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
@@ -723,26 +827,19 @@ export class CommentsView {
       this.showEmpty(this.query ? 'No comments match this search.' : this.timestampOnly.checked ? 'No comments mention a timestamp.' : 'This export contains no comment records.');
       return;
     }
-    if (this.first > 0) fragment.append(button('Show earlier comments', 'pill more-roots', () => {
-      this.first = Math.max(0, this.first - PAGE_SIZE);
-      this.render(false);
-      this.holdScroll();
-      this.list.scrollTop = 0;
-      this.expectedScrollTop = this.list.scrollTop;
-    }));
     for (const item of this.visible.slice(this.first, this.last)) {
       fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
     }
-    if (this.last < this.visible.length) fragment.append(button('Show more comments', 'pill more-roots', () => {
-      this.last += PAGE_SIZE;
-      this.render();
-    }));
     this.holdScroll();
     this.list.replaceChildren(fragment);
     if (preserve) this.list.scrollTop = top;
     this.expectedScrollTop = this.list.scrollTop;
     this.lastWidth = this.list.clientWidth || this.lastWidth;
     this.updateMarks();
+    if (this.last < this.visible.length && this.list.clientHeight > 0
+      && this.list.scrollHeight <= this.list.clientHeight + 200) {
+      this.loadMoreBottom();
+    }
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
     }

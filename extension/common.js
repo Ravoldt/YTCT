@@ -451,7 +451,7 @@ globalThis.YTCT = (() => {
     return {
       messages, trimmed, truncated, transcriptTruncated, transcriptIncluded: captions.rows.length,
       included: comments.rows.length, total: session.commentRows.length,
-      links: citationLinks(session.key, meta.lengthSeconds, comments.rows),
+      links: citationLinks(session.key, meta.lengthSeconds, session.commentRows),
     };
   }
 

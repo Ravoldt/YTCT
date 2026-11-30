@@ -987,53 +987,91 @@ function makeStreamReader() {
   const toolNames = [];
   let webSearchUsed = false;
 
-  function collectToolsFrom(data, choice, delta) {
-    if (Array.isArray(data?.citations)) {
-      for (const c of data.citations) {
-        if (typeof c === 'string') toolSources.push({ url: c, title: '' });
-        else if (c && typeof c === 'object') toolSources.push({ url: c.url || c.uri, title: c.title || '' });
-      }
-      if (data.citations.length) { webSearchUsed = true; toolNames.push('web_search'); }
+  function pushSource(rawUrl, rawTitle = '') {
+    const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    toolSources.push({ url, title: typeof rawTitle === 'string' ? rawTitle.trim() : '' });
+    webSearchUsed = true;
+  }
+
+  function collectQueriesFromArgs(raw) {
+    if (!raw) return;
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch { return; }
     }
-    if (Array.isArray(data?.search_results)) {
-      for (const s of data.search_results) {
-        if (s && typeof s === 'object') toolSources.push({ url: s.url || s.link, title: s.title || '' });
+    if (!raw || typeof raw !== 'object') return;
+    if (typeof raw.query === 'string' && raw.query.trim()) toolQueries.push(raw.query.trim());
+    if (typeof raw.q === 'string' && raw.q.trim()) toolQueries.push(raw.q.trim());
+    if (Array.isArray(raw.queries)) {
+      for (const q of raw.queries) if (typeof q === 'string' && q.trim()) toolQueries.push(q.trim());
+    }
+    if (typeof raw.url === 'string') pushSource(raw.url, raw.title || '');
+  }
+
+  function collectToolsFrom(data, choice, delta) {
+    for (const citeList of [
+      data?.citations, choice?.message?.citations, delta?.citations,
+      data?.citations_delta, delta?.citations_delta,
+    ]) {
+      const items = Array.isArray(citeList) ? citeList : (citeList && typeof citeList === 'object' ? [citeList] : null);
+      if (!items) continue;
+      for (const c of items) {
+        if (typeof c === 'string') pushSource(c);
+        else if (c && typeof c === 'object') {
+          const inner = c.citation || c.url_citation || c;
+          pushSource(inner.url || inner.uri || inner.link, inner.title || inner.site_name || '');
+        }
       }
-      if (data.search_results.length) { webSearchUsed = true; toolNames.push('web_search'); }
+      if (items.length) { webSearchUsed = true; toolNames.push('web_search'); }
+    }
+    for (const resList of [data?.search_results, choice?.message?.search_results, delta?.search_results]) {
+      if (!Array.isArray(resList)) continue;
+      for (const s of resList) {
+        if (s && typeof s === 'object') pushSource(s.url || s.link || s.uri, s.title || s.site_name || '');
+      }
+      if (resList.length) { webSearchUsed = true; toolNames.push('web_search'); }
     }
     if (Array.isArray(data?.web_search)) {
       for (const s of data.web_search) {
-        if (s && typeof s === 'object') toolSources.push({ url: s.link || s.url, title: s.title || '' });
+        if (s && typeof s === 'object') pushSource(s.link || s.url || s.uri, s.title || s.site_name || '');
       }
       if (data.web_search.length) { webSearchUsed = true; toolNames.push('web_search'); }
     }
-    for (const gm of [data?.groundingMetadata, data?.grounding_metadata, choice?.groundingMetadata, choice?.grounding_metadata, choice?.message?.grounding_metadata]) {
+    for (const gm of [
+      data?.groundingMetadata, data?.grounding_metadata,
+      choice?.groundingMetadata, choice?.grounding_metadata,
+      choice?.message?.groundingMetadata, choice?.message?.grounding_metadata,
+      delta?.groundingMetadata, delta?.grounding_metadata,
+    ]) {
       if (!gm || typeof gm !== 'object') continue;
       if (Array.isArray(gm.webSearchQueries)) {
-        for (const q of gm.webSearchQueries) if (typeof q === 'string') toolQueries.push(q);
+        for (const q of gm.webSearchQueries) if (typeof q === 'string' && q.trim()) toolQueries.push(q.trim());
       }
       if (Array.isArray(gm.web_search_queries)) {
-        for (const q of gm.web_search_queries) if (typeof q === 'string') toolQueries.push(q);
+        for (const q of gm.web_search_queries) if (typeof q === 'string' && q.trim()) toolQueries.push(q.trim());
       }
       const chunks = gm.groundingChunks || gm.grounding_chunks;
       if (Array.isArray(chunks)) {
         for (const ch of chunks) {
-          const web = ch?.web || ch;
-          if (web?.uri || web?.url) toolSources.push({ url: web.uri || web.url, title: web.title || '' });
+          const web = ch?.web || ch?.retrievedContext || ch?.retrieved_context || ch?.maps || ch;
+          pushSource(web?.uri || web?.url, web?.title || '');
         }
       }
       if (toolQueries.length || toolSources.length) { webSearchUsed = true; toolNames.push('google_search'); }
     }
+    for (const ucm of [
+      data?.urlContextMetadata, data?.url_context_metadata,
+      choice?.urlContextMetadata, choice?.url_context_metadata,
+    ]) {
+      const list = ucm?.urlMetadata || ucm?.url_metadata;
+      if (!Array.isArray(list)) continue;
+      for (const item of list) pushSource(item?.retrievedUrl || item?.retrieved_url || item?.url, item?.title || '');
+    }
     for (const srcList of [data?.sources, choice?.message?.sources, delta?.sources]) {
       if (!Array.isArray(srcList)) continue;
       for (const s of srcList) {
-        if (typeof s === 'string') {
-          toolSources.push({ url: s, title: '' });
-          webSearchUsed = true;
-        } else if (s && typeof s === 'object' && (s.url || s.uri || s.link)) {
-          toolSources.push({ url: s.url || s.uri || s.link, title: s.title || s.site_name || '' });
-          webSearchUsed = true;
-        }
+        if (typeof s === 'string') pushSource(s);
+        else if (s && typeof s === 'object') pushSource(s.url || s.uri || s.link, s.title || s.site_name || '');
       }
       if (srcList.length) toolNames.push('deepseek_web_search');
     }
@@ -1041,10 +1079,29 @@ function makeStreamReader() {
       if (!Array.isArray(annList)) continue;
       for (const ann of annList) {
         const cite = ann?.url_citation || ann;
-        if (cite?.url) {
-          toolSources.push({ url: cite.url, title: cite.title || '' });
-          webSearchUsed = true;
+        if (cite?.url || cite?.uri) {
+          pushSource(cite.url || cite.uri, cite.title || cite.site_name || '');
           toolNames.push('web_search');
+        }
+      }
+    }
+    for (const srvCalls of [data?.server_tool_calls, choice?.message?.server_tool_calls, delta?.server_tool_calls]) {
+      if (!Array.isArray(srvCalls)) continue;
+      for (const call of srvCalls) {
+        if (!call || typeof call !== 'object') continue;
+        const name = call.name || call.type || call.action || call.kind;
+        if (typeof name === 'string' && name.trim()) {
+          toolNames.push(name.trim());
+          if (/search|web|fetch|read_url|browse/i.test(name)) webSearchUsed = true;
+        }
+        collectQueriesFromArgs(call);
+        collectQueriesFromArgs(call.input || call.arguments || call.function?.arguments);
+        for (const arr of [call.results, call.sources, call.pages, call.search_results, call.search_results?.results]) {
+          if (!Array.isArray(arr)) continue;
+          for (const item of arr) {
+            if (typeof item === 'string') pushSource(item);
+            else if (item && typeof item === 'object') pushSource(item.url || item.uri || item.link, item.title || item.site_name || '');
+          }
         }
       }
     }
@@ -1054,8 +1111,9 @@ function makeStreamReader() {
         const name = call?.function?.name || call?.name || call?.type;
         if (typeof name === 'string' && name.trim()) {
           toolNames.push(name.trim());
-          if (/search|web|browse/i.test(name)) webSearchUsed = true;
+          if (/search|web|fetch|read_url|browse/i.test(name)) webSearchUsed = true;
         }
+        collectQueriesFromArgs(call?.function?.arguments || call?.arguments);
       }
     }
     for (const execList of [delta?.executed_tools, choice?.message?.executed_tools, data?.executed_tools]) {
@@ -1064,17 +1122,12 @@ function makeStreamReader() {
         const name = tool?.type || tool?.name;
         if (typeof name === 'string' && name.trim()) {
           toolNames.push(name.trim());
-          if (/search|web|browse/i.test(name)) webSearchUsed = true;
+          if (/search|web|fetch|read_url|browse/i.test(name)) webSearchUsed = true;
         }
-        if (typeof tool?.arguments === 'string') {
-          try {
-            const parsed = JSON.parse(tool.arguments);
-            if (typeof parsed?.query === 'string') toolQueries.push(parsed.query);
-          } catch {}
-        }
+        collectQueriesFromArgs(tool?.arguments);
         if (Array.isArray(tool?.search_results?.results)) {
           for (const r of tool.search_results.results) {
-            if (r?.url) toolSources.push({ url: r.url, title: r.title || '' });
+            if (r?.url) pushSource(r.url, r.title || '');
           }
         }
       }
@@ -1188,7 +1241,22 @@ function makeStreamReader() {
     get rawTimings() { return rawTimings; },
     get model() { return model; },
     get serviceTier() { return serviceTier; },
-    get toolsInfo() { return { webSearchUsed, queries: toolQueries, sources: toolSources, tools: toolNames }; },
+    get toolsInfo() {
+      let sources = toolSources;
+      if (webSearchUsed && !sources.length && content) {
+        // Fallback when a search-enabled model cites external URLs inline in Markdown without emitting annotations/sources.
+        const extracted = [];
+        for (const match of content.matchAll(/\[([^\]\r\n]{1,120})\]\((https:\/\/[^\s<>()]+)\)/g)) {
+          try {
+            const u = new URL(match[2]);
+            if (/(?:^|\.)(?:youtube\.com|youtu\.be)$/i.test(u.hostname)) continue;
+            extracted.push({ url: u.href, title: match[1].trim() });
+          } catch {}
+        }
+        if (extracted.length) sources = extracted;
+      }
+      return { webSearchUsed, queries: toolQueries, sources, tools: toolNames };
+    },
     get finish() { return finish; },
     get done() { return done; },
   };

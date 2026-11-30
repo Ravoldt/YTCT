@@ -231,6 +231,140 @@ async function llmApprovalsAction(message) {
   return list;
 }
 
+function sanitizeTelemetryItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const key = String(raw.key || '').trim().slice(0, 80);
+  if (!key) return null;
+  const out = {
+    key,
+    label: String(raw.label || key).slice(0, 80),
+    shortLabel: String(raw.shortLabel || raw.label || key).slice(0, 40),
+    value: String(raw.value ?? '').slice(0, 200),
+    shortValue: String(raw.shortValue ?? raw.value ?? '').slice(0, 80),
+  };
+  if (typeof raw.tone === 'string' && ['accent', 'muted'].includes(raw.tone)) out.tone = raw.tone;
+  if (typeof raw.detail === 'string' && raw.detail) out.detail = raw.detail.slice(0, 300);
+  if (typeof raw.hint === 'string' && raw.hint) out.hint = raw.hint.slice(0, 300);
+  if (Array.isArray(raw.queries) && raw.queries.length) {
+    out.queries = raw.queries.filter((q) => typeof q === 'string' && q.trim()).map((q) => q.trim().slice(0, 200)).slice(0, 12);
+  }
+  if (Array.isArray(raw.sources) && raw.sources.length) {
+    out.sources = raw.sources
+      .filter((s) => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+      .map((s) => ({
+        url: s.url.slice(0, 2000),
+        title: String(s.title || '').slice(0, 140),
+        host: String(s.host || '').slice(0, 120),
+      }))
+      .slice(0, 20);
+  }
+  return out;
+}
+
+function sanitizeAskTurn(raw, index = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const question = String(raw.question || '').trim().slice(0, 20000);
+  const answer = String(raw.answer || '').slice(0, 200000);
+  if (!question && !answer) return null;
+  const id = typeof raw.id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(raw.id)
+    ? raw.id : 'turn-' + Date.now() + '-' + index;
+  const cleanPairs = (arr, maxKey, maxVal) => (Array.isArray(arr) ? arr : [])
+    .filter((pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string')
+    .slice(0, 300)
+    .map(([a, b]) => [a.slice(0, maxKey), b.slice(0, maxVal)]);
+  let telemetry = null;
+  if (raw.telemetry && typeof raw.telemetry === 'object') {
+    const t = raw.telemetry;
+    telemetry = {
+      model: String(t.model || '').slice(0, 160),
+      live: t.live !== false,
+      promptTokens: Math.max(0, Math.floor(Number(t.promptTokens) || 0)),
+      outputTokens: Math.max(0, Math.floor(Number(t.outputTokens) || 0)),
+      responseOutputTokens: Math.max(0, Math.floor(Number(t.responseOutputTokens) || 0)),
+      reasoningTokens: Math.max(0, Math.floor(Number(t.reasoningTokens) || 0)),
+      totalTokens: Math.max(0, Math.floor(Number(t.totalTokens) || 0)),
+      cacheReadTokens: Math.max(0, Math.floor(Number(t.cacheReadTokens) || 0)),
+      costInfo: t.costInfo && typeof t.costInfo === 'object'
+        ? {
+          total: Number(t.costInfo.total) || 0,
+          detail: String(t.costInfo.detail || '').slice(0, 300),
+        }
+        : null,
+      items: (Array.isArray(t.items) ? t.items : []).map(sanitizeTelemetryItem).filter(Boolean).slice(0, 48),
+    };
+  }
+  return {
+    id,
+    timestamp: Math.floor(Number(raw.timestamp) || Date.now()),
+    question,
+    answer,
+    provider: String(raw.provider || '').slice(0, 40),
+    model: String(raw.model || '').slice(0, 160),
+    profileId: String(raw.profileId || '').slice(0, 80),
+    profileLabel: String(raw.profileLabel || raw.model || '').slice(0, 80),
+    duration: Math.max(0, Number(raw.duration) || 0),
+    comments: cleanPairs(raw.comments, 20, 120),
+    authors: cleanPairs(raw.authors, 120, 240),
+    telemetry,
+  };
+}
+
+function sanitizeAskConversation(raw, index = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const key = String(raw.key || '').trim().slice(0, 160);
+  if (!isMediaSource(key)) return null;
+  const turns = (Array.isArray(raw.turns) ? raw.turns : [])
+    .map((t, i) => sanitizeAskTurn(t, i))
+    .filter(Boolean)
+    .slice(-40);
+  if (!turns.length) return null;
+  const id = typeof raw.id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(raw.id)
+    ? raw.id : 'conv-' + Date.now() + '-' + index;
+  const createdAt = Math.floor(Number(raw.createdAt) || turns[0].timestamp || Date.now());
+  const updatedAt = Math.floor(Number(raw.updatedAt) || turns.at(-1)?.timestamp || createdAt);
+  return {
+    id,
+    key,
+    title: String(raw.title || '').trim().slice(0, 200),
+    createdAt,
+    updatedAt,
+    shareTranscript: raw.shareTranscript === true,
+    turns,
+  };
+}
+
+async function askHistoryAction(message) {
+  const stored = (await chrome.storage.local.get('askHistory')).askHistory;
+  let list = Array.isArray(stored) ? stored.map((c, i) => sanitizeAskConversation(c, i)).filter(Boolean) : [];
+  if (message.action === 'save' && message.conversation) {
+    const clean = sanitizeAskConversation(message.conversation, list.length);
+    if (!clean) return list;
+    const idx = list.findIndex((c) => c.id === clean.id);
+    if (idx >= 0) list[idx] = clean;
+    else list.unshift(clean);
+    list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    list = list.slice(0, 60);
+    await chrome.storage.local.set({ askHistory: list });
+    return list;
+  }
+  if (message.action === 'delete' && typeof message.id === 'string') {
+    list = list.filter((c) => c.id !== message.id);
+    await chrome.storage.local.set({ askHistory: list });
+    return list;
+  }
+  if (message.action === 'clear') {
+    if (typeof message.key === 'string' && message.key) {
+      list = list.filter((c) => c.key !== message.key);
+    } else {
+      list = [];
+    }
+    await chrome.storage.local.set({ askHistory: list });
+    return list;
+  }
+  list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return list;
+}
+
 async function searchPresetsAction(message) {
   const stored = (await chrome.storage.local.get('searchPresets')).searchPresets;
   let presets = Array.isArray(stored) ? stored.map(normalizeSearchPreset).filter(Boolean).slice(0, 50) : [];
@@ -558,6 +692,9 @@ async function handle(message, sender) {
     case 'llm-approvals':
       if (!panelTab) throw new Error('Open the side panel to manage assistant approvals.');
       return cacheTask(() => llmApprovalsAction(message));
+    case 'ask-history':
+      if (!panelTab) throw new Error('Open the side panel to view Ask history.');
+      return cacheTask(() => askHistoryAction(message));
     case 'pricing-lookup':
       if (!panelTab) throw new Error('Open the side panel to check model pricing.');
       return lookupPricingInWorker({
@@ -767,16 +904,49 @@ chrome.permissions.onRemoved.addListener(() => {
   teardownLoopback().catch(() => {});
 });
 
+async function syncTabSidePanel(tabId, tab = null) {
+  if (!Number.isInteger(tabId) || tabId <= 0) return;
+  try {
+    const info = tab || await chrome.tabs.get(tabId);
+    const allowed = !!info && !info.incognito && isMediaSource(sourceKey(info.url));
+    const current = typeof chrome.sidePanel.getOptions === 'function'
+      ? await chrome.sidePanel.getOptions({ tabId }).catch(() => null)
+      : null;
+    if (allowed) {
+      const targetPath = panelPath(tabId);
+      if (!current?.enabled || current.path !== targetPath) {
+        await chrome.sidePanel.setOptions({ tabId, path: targetPath, enabled: true });
+      }
+    } else {
+      if (current?.enabled !== false) {
+        await chrome.sidePanel.setOptions({ tabId, enabled: false });
+      }
+      if (typeof chrome.sidePanel.close === 'function') {
+        await chrome.sidePanel.close({ tabId }).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
 chrome.sidePanel.onClosed.addListener(({ tabId }) => { if (tabId) releaseTab(tabId); });
 chrome.action.onClicked.addListener((tab) => {
-  if (tab.id && isMediaSource(sourceKey(tab.url))) chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+  if (!tab.id || tab.incognito || !isMediaSource(sourceKey(tab.url))) return;
+  // Keep open() synchronous inside the click handler to preserve the user gesture.
+  chrome.sidePanel.setOptions({ tabId: tab.id, path: panelPath(tab.id), enabled: true }).catch(() => {});
+  chrome.sidePanel.open({ tabId: tab.id }).catch(() => {});
+});
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  syncTabSidePanel(tabId);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   cacheTask(() => setVisit(tabId, '')).catch(() => {});
   releaseTab(tabId);
 });
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (change.status !== 'complete' || isMediaSource(sourceKey(tab.url))) return;
+  if (change.url === undefined && change.status !== 'complete') return;
+  const media = !tab.incognito && isMediaSource(sourceKey(tab.url));
+  syncTabSidePanel(tabId, tab);
+  if (media) return;
   cacheTask(async () => {
     const visits = await sessionValue('visits', {});
     if (visits[tabId]) await setVisit(tabId, '');
@@ -790,7 +960,10 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
   chrome.alarms.create('maintenance', { periodInMinutes: 30 });
 });
-chrome.runtime.onStartup.addListener(() => chrome.alarms.create('maintenance', { periodInMinutes: 30 }));
+chrome.runtime.onStartup.addListener(() => {
+  chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
+  chrome.alarms.create('maintenance', { periodInMinutes: 30 });
+});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'local-model-idle') {
     modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
