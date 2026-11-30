@@ -50,6 +50,81 @@ function appendHighlightedChunk(node, chunk, highlightRegex) {
   if (last < chunk.length) node.append(chunk.slice(last));
 }
 
+function safeEmoteUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.port || url.username || url.password) return '';
+    if (['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com'].includes(url.hostname)) return url.href;
+    if (url.hostname === 'www.youtube.com' && /^\/s\/(?:gaming\/)?emoji\//.test(url.pathname)) return url.href;
+  } catch {}
+  return '';
+}
+
+function appendTextWithEmotes(node, chunk, emotes, highlightRegex) {
+  if (!chunk) return;
+  const entries = emotes && typeof emotes === 'object' ? Object.entries(emotes) : [];
+  if (!entries.length) {
+    appendHighlightedChunk(node, chunk, highlightRegex);
+    return;
+  }
+  const valid = new Map();
+  for (const [code, rawUrl] of entries) {
+    if (!code) continue;
+    const url = safeEmoteUrl(rawUrl);
+    if (url) valid.set(code, url);
+  }
+  if (!valid.size) {
+    appendHighlightedChunk(node, chunk, highlightRegex);
+    return;
+  }
+  const keys = [...valid.keys()].sort((a, b) => b.length - a.length);
+  let pattern;
+  try { pattern = new RegExp('(' + keys.map(escapeRegExp).join('|') + ')', 'g'); }
+  catch { appendHighlightedChunk(node, chunk, highlightRegex); return; }
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(chunk)) !== null) {
+    if (match.index > last) appendHighlightedChunk(node, chunk.slice(last, match.index), highlightRegex);
+    const code = match[0];
+    const url = valid.get(code);
+    if (url) {
+      const img = document.createElement('img');
+      img.className = 'yt-emote';
+      img.src = url;
+      img.alt = code;
+      img.title = code;
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.addEventListener('error', () => { img.replaceWith(document.createTextNode(code)); }, { once: true });
+      node.append(img);
+    } else {
+      appendHighlightedChunk(node, code, highlightRegex);
+    }
+    last = match.index + code.length;
+  }
+  if (last < chunk.length) appendHighlightedChunk(node, chunk.slice(last), highlightRegex);
+}
+
+export function parsePublishedAgeSeconds(published) {
+  const raw = String(published || '').replace(/\(edited\)/gi, '').trim().toLowerCase();
+  if (!raw) return Number.POSITIVE_INFINITY;
+  if (raw === 'just now' || raw === 'now' || raw.startsWith('moment')) return 0;
+  if (raw === 'yesterday') return 86400;
+  const match = raw.match(/^(a|an|\d+)\s+(second|sec|s|minute|min|m|hour|hr|h|day|d|week|wk|w|month|mo|year|yr|y)s?\s+ago\b/);
+  if (!match) return Number.POSITIVE_INFINITY;
+  const amount = match[1] === 'a' || match[1] === 'an' ? 1 : Number(match[1]);
+  if (!Number.isFinite(amount)) return Number.POSITIVE_INFINITY;
+  const unit = match[2];
+  if (unit.startsWith('s')) return amount;
+  if (unit === 'm' || unit.startsWith('min')) return amount * 60;
+  if (unit.startsWith('h')) return amount * 3600;
+  if (unit.startsWith('d')) return amount * 86400;
+  if (unit.startsWith('w')) return amount * 604800;
+  if (unit.startsWith('mo')) return amount * 2592000;
+  if (unit.startsWith('y')) return amount * 31536000;
+  return Number.POSITIVE_INFINITY;
+}
+
 export function commentThreads(records) {
   const byId = new Map(records.map((record) => [record.id, record]));
   const owners = new Map();
@@ -89,19 +164,19 @@ export function timestampAnchor(key, seconds, seek, label) {
   return link;
 }
 
-function appendCommentText(node, text, key, duration, seek, highlightRegex = null) {
+function appendCommentText(node, text, key, duration, seek, highlightRegex = null, emotes = null) {
   if (!key.startsWith('video:')) {
-    appendHighlightedChunk(node, text, highlightRegex);
+    appendTextWithEmotes(node, text, emotes, highlightRegex);
     return;
   }
   const hits = commentTimestamps(text, duration).sort((a, b) => a.index - b.index);
   let start = 0;
   for (const hit of hits) {
-    appendHighlightedChunk(node, text.slice(start, hit.index), highlightRegex);
+    appendTextWithEmotes(node, text.slice(start, hit.index), emotes, highlightRegex);
     node.append(timestampAnchor(key, hit.seconds, seek, hit.label));
     start = hit.index + hit.label.length;
   }
-  appendHighlightedChunk(node, text.slice(start), highlightRegex);
+  appendTextWithEmotes(node, text.slice(start), emotes, highlightRegex);
 }
 
 function svg(path) {
@@ -149,8 +224,8 @@ function exceedsClampLines(node) {
 }
 
 export class CommentsView {
-  constructor({ list, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null }) {
-    Object.assign(this, { list, count, follow, timestampOnly, playhead, seek, onFilterChange });
+  constructor({ list, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null }) {
+    Object.assign(this, { list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies });
     this.settings = YTCT.settingsDefaults;
     this.lastWidth = 0;
     this.resizeFrame = 0;
@@ -162,7 +237,7 @@ export class CommentsView {
       this.filter();
     });
     follow.addEventListener('click', () => {
-      this.focused = null;
+      this.clearFocused();
       this.setFollow(true);
       this.tick(this.media, true);
     });
@@ -328,14 +403,30 @@ export class CommentsView {
     this.scrollGuard = performance.now() + 500;
   }
 
-  scrollTo(element) {
+  scrollTo(element, { lookAhead = false } = {}) {
     if (!element) return;
     const target = element.closest?.('.thread.stack-collapsed') || element;
     const listRect = this.list.getBoundingClientRect();
     const itemRect = target.getBoundingClientRect();
     const margin = 8;
     let next = this.list.scrollTop;
-    if (itemRect.top < listRect.top + margin) {
+    if (lookAhead) {
+      const container = element.closest?.('.stack-group, .thread') || target;
+      const nextEl = container.nextElementSibling;
+      const nextRect = nextEl?.getBoundingClientRect();
+      const nextHeight = nextRect && nextRect.height > 0 ? nextRect.height : 84;
+      const maxReserve = Math.max(72, Math.floor(listRect.height * 0.48));
+      const reserveBottom = Math.min(Math.max(72, nextHeight + 10), maxReserve);
+      if (itemRect.top < listRect.top + margin) {
+        next += itemRect.top - listRect.top - margin;
+      } else if (itemRect.bottom > listRect.bottom - reserveBottom) {
+        const deltaBottom = itemRect.bottom - (listRect.bottom - reserveBottom);
+        const maxDelta = Math.max(0, itemRect.top - (listRect.top + margin));
+        next += Math.min(deltaBottom, maxDelta);
+      } else {
+        return;
+      }
+    } else if (itemRect.top < listRect.top + margin) {
       next += itemRect.top - listRect.top - margin;
     } else if (itemRect.bottom > listRect.bottom - margin) {
       next += itemRect.height > listRect.height - margin * 2
@@ -352,20 +443,65 @@ export class CommentsView {
     this.expectedScrollTop = this.list.scrollTop;
   }
 
+  stepAutoScroll(dtSec, wpm = 200) {
+    if (!this.entry || !this.visible?.length || !Number.isFinite(dtSec) || dtSec <= 0) return false;
+    const maxTop = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+    if (maxTop <= 0) return false;
+    if (this.list.scrollTop >= maxTop - 1) {
+      if (!this.checkAutoLoad()) return false;
+    }
+    const speedWpm = Math.max(60, Math.min(600, Number(wpm) || 200));
+    const listRect = this.list.getBoundingClientRect();
+    const readY = listRect.top + Math.min(120, listRect.height * 0.35);
+    let activeRow = null;
+    for (const row of this.nodes.values()) {
+      const rect = row.element.getBoundingClientRect();
+      if (rect.bottom > readY && rect.top <= listRect.bottom) {
+        activeRow = { row, rect };
+        break;
+      }
+    }
+    let targetPxPerSec = (speedWpm / 200) * 34;
+    if (activeRow) {
+      const text = activeRow.row.text?.textContent || activeRow.row.record?.text || '';
+      const words = Math.max(6, text.trim().split(/\s+/).filter(Boolean).length);
+      const height = Math.max(40, activeRow.rect.height);
+      const readSeconds = Math.max(0.5, (words / speedWpm) * 60);
+      targetPxPerSec = Math.max(10, Math.min(180, height / readSeconds));
+    }
+    const alpha = Math.min(1, dtSec * 3.5);
+    this.autoScrollVelocity = this.autoScrollVelocity
+      ? this.autoScrollVelocity + (targetPxPerSec - this.autoScrollVelocity) * alpha
+      : targetPxPerSec;
+    this.autoScrollRemainder = (this.autoScrollRemainder || 0) + this.autoScrollVelocity * Math.min(0.1, dtSec);
+    if (this.autoScrollRemainder >= 1) {
+      const step = Math.floor(this.autoScrollRemainder);
+      this.autoScrollRemainder -= step;
+      this.list.scrollTop = Math.min(Math.max(0, this.list.scrollHeight - this.list.clientHeight), this.list.scrollTop + step);
+      this.checkAutoLoad();
+    }
+    return true;
+  }
+
   reset(key) {
     this.activeTimers ||= new Map();
     this.clearHighlight();
+    this.clearFocused();
     Object.assign(this, {
       key, records: [], byId: new Map(), threads: [], owners: new Map(), visible: [], timeline: [], syncTimeline: [],
-      query: '', searchMode: this.settings?.defaultSearchMode === 'exact' ? 'exact' : 'fuzzy', isRegex: false,
-      filters: defaultFilters(), sort: 'likes', sortPinned: false, regexHitIds: null, semanticScores: null,
+      query: '', searchMode: this.settings?.defaultSearchMode === 'exact' ? 'exact' : (this.settings?.defaultSearchMode === 'semantic' && this.settings?.semanticSearchEnabled ? 'semantic' : 'fuzzy'), isRegex: false,
+      filters: defaultFilters(), sort: 'likes', sortPinned: false, feedSort: 'top', regexHitIds: null, semanticScores: null,
       matchInfo: new Map(), datasetStats: null, lastDiagnosis: null, highlightRegex: null, highlightKey: '',
-      media: null, active: new Map(), lastHighlightedId: null, focused: null, jumpReply: null, first: 0, last: PAGE_SIZE,
-      entry: null, scrollGuard: 0, expectedScrollTop: null,
+      media: null, active: new Map(), lastHighlightedId: null, focused: null, focusedTimer: null, jumpReply: null,
+      first: 0, last: PAGE_SIZE, entry: null, scrollGuard: 0, expectedScrollTop: null,
+      isStreaming: false, autoScrollRemainder: 0, autoScrollVelocity: 0,
     });
     this.expanded = new Map();
     this.expandedStacks = new Set();
     this.full = new Set();
+    this.fullThreads = new Set();
+    this.completedReplyParents = new Set();
+    this.loadingReplyParents = new Set();
     this.nodes = new Map();
     this.timestampOnly.checked = false;
     this.setFollow(false);
@@ -376,12 +512,26 @@ export class CommentsView {
     this.list.replaceChildren();
     this.onFilterChange?.({
       total: 0, matchedThreads: 0, matchedRecords: 0, diagnosis: null,
-      effectiveSort: 'likes', hasQuery: false, hasFilters: false, stats: null,
+      effectiveSort: 'likes', feedSort: this.feedSort, hasQuery: false, hasFilters: false, stats: null,
     });
   }
 
-  load(entry) {
-    if (this.entry === entry) return;
+  load(entry, { streaming = false, completedReplyParents = null } = {}) {
+    if (!streaming && !this.isStreaming && this.entry === entry) return;
+    const hadEntry = !!this.entry && this.records.length > 0;
+    const wasStreaming = this.isStreaming;
+    this.isStreaming = !!streaming;
+    if (completedReplyParents) {
+      for (const pid of completedReplyParents) {
+        if (pid) {
+          this.completedReplyParents.add(pid);
+          this.loadingReplyParents.delete(pid);
+        }
+      }
+    }
+    if (!this.isStreaming) {
+      this.loadingReplyParents.clear();
+    }
     this.entry = entry;
     this.duration = entry?.snapshot?.metadata?.lengthSeconds || this.media?.duration;
     this.records = entry ? YTCT.commentsFromExport(entry).map((record) => ({
@@ -392,6 +542,11 @@ export class CommentsView {
     const { owners, threads } = commentThreads(this.records);
     this.owners = owners;
     this.threads = threads;
+    if (this.loadingReplyParents.size) {
+      for (const thread of this.threads) {
+        if (thread.replies.length > 0) this.loadingReplyParents.delete(thread.root.id);
+      }
+    }
     this.timeline = timelineFor(this.records);
     this.datasetStats = computeDatasetStats(
       this.threads,
@@ -401,6 +556,13 @@ export class CommentsView {
     );
     this.follow.disabled = !this.timeline.length;
     if (!this.timeline.length) this.setFollow(false);
+    this.filter({ preserveScroll: hadEntry && (streaming || wasStreaming) });
+  }
+
+  setFeedSort(next) {
+    const sort = next === 'newest' ? 'newest' : 'top';
+    if (this.feedSort === sort) return;
+    this.feedSort = sort;
     this.filter();
   }
 
@@ -479,6 +641,30 @@ export class CommentsView {
     this.follow.setAttribute('aria-pressed', String(enabled));
   }
 
+  clearFocused() {
+    if (this.focusedTimer) {
+      clearTimeout(this.focusedTimer);
+      this.focusedTimer = null;
+    }
+    this.focused = null;
+  }
+
+  setFocusedComment(id) {
+    this.clearFocused();
+    if (!id) return;
+    const rawAfter = Number(this.settings?.highlightAfter);
+    const afterSec = Number.isFinite(rawAfter) && rawAfter >= 0 ? rawAfter : 3;
+    if (afterSec <= 0) return;
+    this.focused = id;
+    this.focusedTimer = setTimeout(() => {
+      this.focusedTimer = null;
+      if (this.focused === id) {
+        this.focused = null;
+        this.updateMarks();
+      }
+    }, Math.round(afterSec * 1000));
+  }
+
   clearHighlight() {
     if (this.activeTimers) {
       for (const timer of this.activeTimers.values()) clearTimeout(timer);
@@ -488,8 +674,11 @@ export class CommentsView {
     this.lastHighlightedId = null;
   }
 
-  filter() {
-    this.clearHighlight();
+  filter({ preserveScroll = false } = {}) {
+    if (!preserveScroll) {
+      this.clearHighlight();
+      this.fullThreads = new Set();
+    }
     const q = this.query.trim();
     const qLow = q.toLocaleLowerCase();
     const timestamped = this.timestampOnly.checked;
@@ -595,6 +784,8 @@ export class CommentsView {
       const item = {
         ...thread,
         replies,
+        allReplies: thread.replies,
+        rootPass: rootMatch,
         matchedReplies: (!rootMatch && replies.length > 0) || expandForCreatorReply,
         searchScore: threadScore,
       };
@@ -618,6 +809,17 @@ export class CommentsView {
       if (effectiveSort === 'relevance' && q) {
         entries.sort((a, b) => b.score - a.score
           || likesOf(b.thread) - likesOf(a.thread)
+          || String(a.thread.root.id).localeCompare(String(b.thread.root.id)));
+      } else if (!q && this.feedSort === 'newest') {
+        entries.sort((a, b) => parsePublishedAgeSeconds(a.thread.root.published) - parsePublishedAgeSeconds(b.thread.root.published)
+          || ((Number.isFinite(a.thread.root.seq) ? a.thread.root.seq : Number.POSITIVE_INFINITY)
+            - (Number.isFinite(b.thread.root.seq) ? b.thread.root.seq : Number.POSITIVE_INFINITY))
+          || likesOf(b.thread) - likesOf(a.thread)
+          || String(a.thread.root.id).localeCompare(String(b.thread.root.id)));
+      } else {
+        entries.sort((a, b) => likesOf(b.thread) - likesOf(a.thread)
+          || ((Number.isFinite(a.thread.root.seq) ? a.thread.root.seq : Number.POSITIVE_INFINITY)
+            - (Number.isFinite(b.thread.root.seq) ? b.thread.root.seq : Number.POSITIVE_INFINITY))
           || String(a.thread.root.id).localeCompare(String(b.thread.root.id)));
       }
       this.visible = entries;
@@ -664,14 +866,20 @@ export class CommentsView {
 
     const count = (!q && !timestamped && !hasFilters) ? this.records.length : matchedRecords;
     this.count.textContent = this.entry ? count.toLocaleString() : '';
-    this.first = 0;
-    this.last = PAGE_SIZE;
-    this.filteredExpanded = new Map();
-    this.expandedStacks = new Set();
-    this.holdScroll();
-    this.list.scrollTop = 0;
-    this.expectedScrollTop = this.list.scrollTop;
-    this.render(false);
+    if (preserveScroll) {
+      this.first = Math.max(0, Math.min(this.first, Math.max(0, this.visible.length - PAGE_SIZE)));
+      this.last = Math.min(this.visible.length, Math.max(this.last, this.first + PAGE_SIZE));
+      this.render(true);
+    } else {
+      this.first = 0;
+      this.last = PAGE_SIZE;
+      this.filteredExpanded = new Map();
+      this.expandedStacks = new Set();
+      this.holdScroll();
+      this.list.scrollTop = 0;
+      this.expectedScrollTop = this.list.scrollTop;
+      this.render(false);
+    }
     if (this.following) this.tick(this.media, true);
     this.onFilterChange?.({
       total: this.records.length,
@@ -679,6 +887,7 @@ export class CommentsView {
       matchedRecords,
       diagnosis: this.lastDiagnosis,
       effectiveSort,
+      feedSort: this.feedSort,
       hasQuery: !!q,
       hasFilters,
       stats,
@@ -704,7 +913,6 @@ export class CommentsView {
     if (!this.byId.has(id)) return false;
     if (citation) {
       this.setFollow(false);
-      this.focused = id;
       this.full.add(id);
     }
     const root = this.owners.get(id);
@@ -722,7 +930,9 @@ export class CommentsView {
       index = this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
     }
     if (index < 0) return false;
+    if (citation) this.setFocusedComment(id);
     const item = this.visible[index];
+    const lookAhead = !citation && this.timestampOnly.checked && this.following;
     let needsRender = false;
     if (citation && item.kind === 'stack' && item.threads[0].root.id !== root && !this.expandedStacks.has(item.key)) {
       // Reveal a cited comment hidden inside a timestamp stack.
@@ -731,15 +941,17 @@ export class CommentsView {
     }
     if (index < this.first || index >= this.last) {
       this.first = Math.max(0, index - 8);
-      this.last = this.first + PAGE_SIZE;
+      this.last = Math.min(this.visible.length, Math.max(this.first + PAGE_SIZE, index + 4));
       this.jumpReply = id === root ? null : id;
       this.render(false);
     } else if (needsRender || (id !== root && !this.nodes.has(id)) || citation) {
       this.jumpReply = id === root ? null : id;
       this.render();
+    } else if (lookAhead && index >= this.last - 2 && this.last < this.visible.length) {
+      this.loadMoreBottom(PAGE_SIZE);
     }
     this.updateMarks();
-    this.scrollTo(this.nodes.get(id)?.element);
+    this.scrollTo(this.nodes.get(id)?.element, { lookAhead });
     return true;
   }
 
@@ -876,7 +1088,7 @@ export class CommentsView {
     return group;
   }
 
-  renderThread({ root, replies, matchedReplies }, {
+  renderThread({ root, replies, allReplies = replies, matchedReplies }, {
     stackRole = null, stackKey = null, stackExpanded = false, stackCount = 0,
   } = {}) {
     const thread = document.createElement('section');
@@ -894,41 +1106,101 @@ export class CommentsView {
         thread.append(card);
       }
     }
-    const count = replies.length;
+    const hasActive = !!this.query || countActiveFilters(this.filters) > 0 || this.timestampOnly.checked;
+    const fullOpen = hasActive && this.fullThreads.has(root.id);
+    const activeReplies = fullOpen ? allReplies : replies;
+    const hasHiddenReplies = hasActive && allReplies.length > replies.length;
+    const count = activeReplies.length;
+    const expectedReplies = (!hasActive && this.isStreaming && !this.completedReplyParents.has(root.id))
+      ? Math.max(count, parseLikes(root.replyCount))
+      : count;
     const rawBatch = Number(this.settings.replyBatch);
     const loadAll = rawBatch === 0;
-    const batch = loadAll ? count : (rawBatch > 0 ? rawBatch : 10);
-    const hasActive = !!this.query || countActiveFilters(this.filters) > 0 || this.timestampOnly.checked;
+    const batch = loadAll ? Math.max(count, expectedReplies) : (rawBatch > 0 ? rawBatch : 10);
     const expansion = hasActive ? this.filteredExpanded : this.expanded;
-    const expanded = expansion.get(root.id) ?? (matchedReplies ? batch : 0);
-    const jumpIndex = this.jumpReply ? replies.findIndex((reply) => reply.id === this.jumpReply) + 1 : 0;
+    const expanded = fullOpen
+      ? (expansion.get(root.id) ?? allReplies.length)
+      : (expansion.get(root.id) ?? (matchedReplies ? batch : 0));
+    const jumpIndex = this.jumpReply ? activeReplies.findIndex((reply) => reply.id === this.jumpReply) + 1 : 0;
     const visibleCount = Math.min(count, Math.max(expanded, jumpIndex));
     const amount = visibleCount && loadAll ? count : visibleCount;
     const rootRow = this.renderRecord(root, { stackRole, stackKey, stackExpanded, stackCount });
-    if (count) {
-      const toggle = button(amount ? 'Hide replies' : count.toLocaleString() + (count === 1 ? ' reply' : ' replies'), 'text-button', () => {
+    if (expectedReplies > 0) {
+      const loadingReplies = this.loadingReplyParents.has(root.id) && count === 0;
+      const label = loadingReplies
+        ? 'Loading replies…'
+        : amount
+          ? 'Hide replies'
+          : expectedReplies.toLocaleString() + (expectedReplies === 1 ? ' reply' : ' replies');
+      const toggle = button(label, 'text-button', () => {
+        if (count === 0 && expectedReplies > 0 && this.isStreaming) {
+          this.loadingReplyParents.add(root.id);
+          expansion.set(root.id, batch || 10);
+          this.onRequestReplies?.(root.id);
+          this.renderKeeping(root.id);
+          return;
+        }
         if (amount) {
           expansion.set(root.id, 0);
           if (jumpIndex) this.jumpReply = null;
-        } else expansion.set(root.id, batch);
+        } else {
+          expansion.set(root.id, batch);
+          if (this.isStreaming && !this.completedReplyParents.has(root.id) && count < expectedReplies) {
+            this.onRequestReplies?.(root.id);
+          }
+        }
         this.renderKeeping(root.id);
       });
       toggle.classList.add('reply-toggle');
+      toggle.disabled = loadingReplies;
       toggle.setAttribute('aria-expanded', String(!!amount));
-      toggle.prepend(svg(amount ? 'm7 14 5-5 5 5' : 'm7 10 5 5 5-5'));
+      if (!loadingReplies) toggle.prepend(svg(amount ? 'm7 14 5-5 5 5' : 'm7 10 5 5 5-5'));
       rootRow.actions.append(toggle);
+    }
+    if (hasHiddenReplies) {
+      const ctxLabel = fullOpen ? 'Matched only' : 'Full thread (' + (allReplies.length + 1).toLocaleString() + ')';
+      const ctxBtn = button(ctxLabel, 'text-button thread-context-btn', () => {
+        if (this.fullThreads.has(root.id)) {
+          this.fullThreads.delete(root.id);
+          expansion.set(root.id, matchedReplies ? batch : 0);
+        } else {
+          this.fullThreads.add(root.id);
+          expansion.set(root.id, allReplies.length);
+        }
+        this.renderKeeping(root.id);
+      });
+      ctxBtn.title = fullOpen ? 'Show only matching comments in this thread' : 'View this comment in its full thread context';
+      rootRow.actions.append(ctxBtn);
     }
     thread.append(rootRow.element);
     if (amount) {
       const list = document.createElement('div');
       list.className = 'reply-list';
-      for (const reply of replies.slice(0, amount)) list.append(this.renderRecord(reply, { isReply: true }).element);
+      for (const reply of activeReplies.slice(0, amount)) {
+        const replyRow = this.renderRecord(reply, { isReply: true });
+        if (hasHiddenReplies && !fullOpen) {
+          const replyCtx = button('Full thread', 'text-button thread-context-btn', () => {
+            this.fullThreads.add(root.id);
+            expansion.set(root.id, allReplies.length);
+            this.jumpReply = reply.id;
+            this.renderKeeping(reply.id);
+          });
+          replyCtx.title = 'View this reply with its parent comment and full reply chain';
+          replyRow.actions.append(replyCtx);
+        }
+        list.append(replyRow.element);
+      }
       if (amount < count) {
         const next = Math.min(batch, count - amount);
         list.append(button('Show ' + next + ' more ' + (next === 1 ? 'reply' : 'replies'), 'text-button', () => {
           expansion.set(root.id, amount + batch);
           this.renderKeeping(root.id);
         }));
+      } else if (!hasActive && this.isStreaming && !this.completedReplyParents.has(root.id) && count < expectedReplies) {
+        const loadingMore = document.createElement('span');
+        loadingMore.className = 'likes';
+        loadingMore.textContent = 'Loading remaining replies…';
+        list.append(loadingMore);
       }
       thread.append(list);
     }
@@ -1001,15 +1273,22 @@ export class CommentsView {
     }
     const more = button('Read more', 'text-button', () => {
       if (this.full.has(record.id)) this.full.delete(record.id);
-      else {
-        this.full.add(record.id);
-        this.focused = record.id;
-      }
+      else this.full.add(record.id);
       this.updateMarks();
     });
     actions.prepend(more);
     body.append(byline, text, actions);
     element.append(avatar, body);
+
+    if (stackRole === 'top' && stackCount > 4 && !stackExpanded) {
+      element.classList.add('has-stack-badge');
+      const countBadge = document.createElement('span');
+      countBadge.className = 'stack-count-badge';
+      countBadge.textContent = String(stackCount);
+      countBadge.title = stackCount + ' comments in this stack';
+      countBadge.setAttribute('aria-label', stackCount + ' comments in this stack');
+      element.append(countBadge);
+    }
 
     if (stackRole === 'top' && stackKey) {
       const arrow = document.createElement('button');
@@ -1063,7 +1342,7 @@ export class CommentsView {
         row.displayed = value;
         row.highlightKey = nextHighlightKey;
         text.replaceChildren();
-        appendCommentText(text, value, this.key, this.duration, this.seek, this.highlightRegex);
+        appendCommentText(text, value, this.key, this.duration, this.seek, this.highlightRegex, record.emotes);
         changed = true;
       }
     }

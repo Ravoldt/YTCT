@@ -8,6 +8,7 @@ globalThis.YTCT = (() => {
     format: 'markdown', shareTranscript: false, autoCollect: false, contextWindow: 32768, debugOllama: false, cacheEnabled: false,
     cacheDays: 7, cacheMB: 100, unusedCacheHours: 24, highlightBefore: 3, highlightAfter: 3, replyBatch: 10,
     fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false,
+    autoScrollEnabled: false, autoScrollWpm: 200,
     defaultSearchMode: 'fuzzy', semanticSearchEnabled: false, semanticModel: 'arctic-xs', semanticDevice: 'auto',
   });
 
@@ -102,7 +103,9 @@ globalThis.YTCT = (() => {
     L.push('');
 
     for (const c of tops) {
-      L.push(`## @${c.author || 'unknown'} — ${c.published || 'unknown time'}${c.likes && c.likes !== '0' ? ' — ' + c.likes + ' likes' : ''}`);
+      const topLikes = String(c.likes || '').trim();
+      const topLikeLabel = topLikes && topLikes !== '0' ? ' — ' + topLikes + ' likes' : '';
+      L.push(`## @${c.author || 'unknown'} — ${c.published || 'unknown time'}${topLikeLabel}`);
       L.push('');
       L.push(c.text || '*(no text attribution — image/emoji only)*');
       L.push('');
@@ -111,8 +114,10 @@ globalThis.YTCT = (() => {
         L.push(`**Replies (${rs.length}):**`);
         L.push('');
         for (const r of rs) {
+          const replyLikes = String(r.likes || '').trim();
+          const replyLikeLabel = replyLikes && replyLikes !== '0' ? ' · ' + replyLikes + ' likes' : '';
           L.push(
-            `- **@${r.author || 'unknown'}**${r.published ? ' · ' + r.published : ''}${r.likes && r.likes !== '0' ? ' · ' + r.likes + ' likes' : ''}: ${String(r.text || '').replace(/\n/g, '\n  ')}`
+            `- **@${r.author || 'unknown'}**${r.published ? ' · ' + r.published : ''}${replyLikeLabel}: ${String(r.text || '').replace(/\n/g, '\n  ')}`
           );
         }
         L.push('');
@@ -386,7 +391,8 @@ globalThis.YTCT = (() => {
       const ref = byId.get(comment.id);
       const parent = byId.get(comment.parent);
       const labels = [];
-      if (comment.likes && comment.likes !== '0') labels.push(comment.likes + ' likes');
+      const cleanLikes = String(comment.likes || '').trim();
+      if (cleanLikes && cleanLikes !== '0') labels.push(cleanLikes + ' likes');
       if (comment.parent) labels.push(parent ? 'reply to ' + parent : 'reply');
       const author = String(comment.author || 'unknown').replace(/\s+/g, ' ');
       const text = '[' + ref + '] @' + author + (labels.length ? ' (' + labels.join(', ') + ')' : '') +

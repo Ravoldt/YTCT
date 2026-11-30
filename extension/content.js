@@ -40,18 +40,56 @@
       return;
     }
     if (port !== bridgePort || !source || !message || message.key !== source.key || sourceKey(location.href) !== source.key) return;
+    if (message.event === 'stream-batch' && message.batch && Array.isArray(message.batch.comments)) {
+      const b = message.batch;
+      if (!source.streamState) {
+        source.streamState = {
+          source: typeof b.source === 'string' ? b.source : '',
+          metadata: b.metadata || null,
+          reportedCount: Number(b.reportedCount) || 0,
+          commentsById: new Map(),
+          completedReplyParents: new Set(),
+        };
+      }
+      if (b.metadata) source.streamState.metadata = b.metadata;
+      if (Number(b.reportedCount) > 0) source.streamState.reportedCount = Number(b.reportedCount);
+      for (const c of b.comments) {
+        if (c?.id && !source.streamState.commentsById.has(c.id)) {
+          source.streamState.commentsById.set(c.id, c);
+        }
+      }
+      for (const pid of b.completedReplyParents || []) {
+        if (typeof pid === 'string' && pid) source.streamState.completedReplyParents.add(pid);
+      }
+      sendAll({
+        event: 'stream-batch',
+        key: source.key,
+        pageId: source.pageId,
+        batch: {
+          source: source.streamState.source,
+          metadata: b.metadata || null,
+          reportedCount: source.streamState.reportedCount,
+          phase: typeof b.phase === 'string' ? b.phase.slice(0, 16) : '',
+          totalCount: source.streamState.commentsById.size,
+          completedReplyParents: Array.isArray(b.completedReplyParents) ? b.completedReplyParents : [],
+          comments: b.comments,
+        },
+      });
+      return;
+    }
     if (message.event === 'progress' && message.progress && typeof message.progress.running === 'boolean') {
-      const { running, ratio, count, status, reason } = message.progress;
+      const { running, ratio, count, status, reason, phase, empty } = message.progress;
       source.progress = {
         running, ratio: Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : 0,
         count: Number.isSafeInteger(count) && count > 0 ? count : 0,
-        status: typeof status === 'string' ? status.slice(0, 24) : '',
+        phase: typeof phase === 'string' ? phase.slice(0, 16) : '',
+        status: empty ? 'empty' : (typeof status === 'string' ? status.slice(0, 24) : ''),
         reason: typeof reason === 'string' ? reason.slice(0, 512) : '',
       };
       refreshDownloads();
       sendAll(stateForPanel());
       if (source.waitingForTokens && source.autoCollect && !source.stopped && !source.export && !source.job
-        && message.progress.count > 0 && document.visibilityState === 'visible') {
+        && message.progress.count > 0) {
         source.waitingForTokens = false;
         source.retried = true;
         collect(source, { background: true }).catch(() => {});
@@ -304,26 +342,28 @@
 
   function scheduleCollection(current) {
     if (!current?.mounted || !current.autoCollect || current.scheduled || current.export || current.job || current.stopped
-      || !isMediaSource(current.key) || document.readyState !== 'complete' || document.visibilityState !== 'visible') return;
+      || current.emptyCollected || !isMediaSource(current.key) || document.readyState !== 'complete') return;
     current.scheduled = true;
+    const isBackgroundTab = document.visibilityState !== 'visible';
+    current.progress = { running: false, ratio: 0, count: 0, status: 'scheduled', reason: 'Collection will begin soon…' };
+    sendAll(stateForPanel());
     const measure = () => {
       const element = document.querySelector(current.key.startsWith('video:') ? '#movie_player' : 'ytd-post-renderer');
       return element ? element.offsetWidth + 'x' + element.offsetHeight : '';
     };
-    const size = measure();
+    const size = isBackgroundTab ? '' : measure();
+    const delayMs = isBackgroundTab ? 1500 : 2600;
     current.scheduleTimer = setTimeout(() => {
       current.scheduleTimer = null;
-      if (source !== current || current.stopped || current.export || current.job) return;
-      if (document.visibilityState !== 'visible') {
-        current.scheduled = false;
-        return;
-      }
-      if (measure() !== size && (current.measureChecks || 0) < 8) {
+      if (source !== current || current.stopped || current.export || current.job || current.emptyCollected) return;
+      if (!isBackgroundTab && document.visibilityState === 'visible' && measure() !== size && (current.measureChecks || 0) < 6) {
         current.measureChecks = (current.measureChecks || 0) + 1;
         current.scheduled = false;
         scheduleCollection(current);
-      } else collect(current, { background: true }).catch(() => {});
-    }, 3200);
+      } else {
+        collect(current, { background: true }).catch(() => {});
+      }
+    }, delayMs);
   }
 
   function mergeIncrementalSnapshot(baseSnapshot, deltaSnapshot) {
@@ -362,7 +402,9 @@
       if (source !== current) return null;
       await current.bound;
       if (source !== current) return null;
-      current.progress = { running: true, ratio: 0 };
+      current.emptyCollected = false;
+      if (!refresh) current.streamState = null;
+      current.progress = { running: true, ratio: 0, phase: 'top' };
       refreshDownloads();
       sendAll(stateForPanel());
       const { snapshot, result, incremental } = await page('collect', current, {
@@ -371,6 +413,12 @@
       if (source !== current) return null;
       if (!snapshot) {
         if (result?.status === 'stopped') return null;
+        if (result?.empty === true) {
+          current.emptyCollected = true;
+          current.streamState = null;
+          current.progress = { running: false, ratio: 0, count: 0, status: 'empty', reason: result.reason || 'No comments available' };
+          return null;
+        }
         if (background && !current.retried) {
           // Some videos only expose the first continuation after their comment section initializes.
           current.waitingForTokens = true;
@@ -379,6 +427,7 @@
         }
         throw new Error(result?.reason || 'YouTube returned no comments.');
       }
+      current.streamState = null;
       if (!snapshot.metadata || !Array.isArray(snapshot.comments)
         || new Blob([JSON.stringify(snapshot)]).size > maxEntryBytes - 1024) {
         throw new Error('YouTube returned an invalid or oversized comment export.');
@@ -1009,6 +1058,11 @@
       if (theaterActive()) {
         source.pendingTheaterOpen = false;
         source.theaterOpened = true;
+        // Two-way linking: toggling theater mode off closes the linked side panel cleanly.
+        if (panels.size) {
+          markTheaterOwned(false);
+          sendAll({ event: 'panel-close' });
+        }
         return;
       }
       if (!panels.size) openPanelFromTheaterGesture(true);
@@ -1028,6 +1082,11 @@
       if (theaterActive()) {
         source.pendingTheaterOpen = false;
         source.theaterOpened = true;
+        // Two-way linking: clicking the theater toggle button off closes the linked side panel.
+        if (panels.size) {
+          markTheaterOwned(false);
+          sendAll({ event: 'panel-close' });
+        }
         return;
       }
       if (!panels.size) openPanelFromTheaterGesture(true);
@@ -1074,7 +1133,27 @@
       if (!current || message.key !== current.key || typeof message.id !== 'string') return;
       async function handle() {
         if (message.action === 'seek') return seek(message.seconds);
-        if (message.action === 'load-collected') return current.export || null;
+        if (message.action === 'load-collected') {
+          if (current.export) return current.export;
+          if (current.streamState?.commentsById?.size) {
+            return {
+              streaming: true,
+              completedReplyParents: [...current.streamState.completedReplyParents],
+              snapshot: {
+                source: current.streamState.source || location.href,
+                metadata: current.streamState.metadata || { kind: current.key.split(':')[0], title: title() },
+                reportedCount: current.streamState.reportedCount,
+                collection: { status: 'partial', reason: 'collection in progress', pendingPages: 1, limitReached: false },
+                stats: { requests: 0, attempts: 0, sort: '', errors: [] },
+                comments: [...current.streamState.commentsById.values()],
+              },
+            };
+          }
+          return null;
+        }
+        if (message.action === 'prioritize-replies') {
+          return page('prioritize-replies', current, { commentId: String(message.commentId || '') });
+        }
         if (message.action === 'check-count') return page('check-count', current);
         if (message.action === 'collect') {
           return collect(current, {

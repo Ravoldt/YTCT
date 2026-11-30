@@ -23,6 +23,7 @@
       </svg>
     </button>
   </header>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <div id="video-tools" class="video-tools" hidden>
     <div class="mode-toggle-group">
@@ -34,7 +35,14 @@
       </label>
       <span id="playhead-time" class="playhead-time" hidden></span>
     </div>
-    <button id="follow" class="pill" type="button" aria-pressed="false" disabled>Sync to video time</button>
+    <div class="video-tools-right">
+      <div id="feed-sort-group" class="sort-group" role="group" aria-label="Sort comments">
+        <button type="button" data-feed-sort="top" aria-pressed="true">Top</button>
+        <button type="button" data-feed-sort="newest" aria-pressed="false">Newest</button>
+      </div>
+      <button id="auto-scroll-btn" class="pill" type="button" aria-pressed="false" hidden>Auto-scroll</button>
+      <button id="follow" class="pill" type="button" aria-pressed="false" disabled>Sync to video time</button>
+    </div>
   </div>
   <div id="notice" role="status" class="notice" hidden></div>
   <div id="collection" class="collection" hidden>
@@ -245,7 +253,7 @@
         <fieldset>
           <legend>Comments</legend>
           <label>Auto-collect comments after page load <input name="autoCollect" type="checkbox"></label>
-          <label>Open side panel with theater mode (T) <input name="linkTheater" type="checkbox"></label>
+          <label>Link side panel with theater mode (T) <input name="linkTheater" type="checkbox"></label>
           <label>Replies per click (0 = all) <input name="replyBatch" type="number" min="0" max="10000"
               required></label>
           <label>Text scale
@@ -260,9 +268,12 @@
               required></label>
           <label>Stack nearby timestamped comments <input name="stackComments" type="checkbox"></label>
           <label>Stack window (seconds) <input name="stackWindow" type="number" min="0" max="60" required></label>
+          <label>Smooth auto-scroll (outside timestamp mode) <input name="autoScrollEnabled" type="checkbox"></label>
+          <label>Auto-scroll reading speed (WPM) <input name="autoScrollWpm" type="number" min="60" max="600" step="10"
+              required></label>
           <p class="hint">Highlight times are measured in real seconds regardless of playback speed. When theater mode
-            linking is on, pressing T or clicking theater mode opens the side panel (or on your first click/keypress if
-            already in theater mode).</p>
+            linking is on, toggling theater mode opens and closes the side panel. Auto-scroll pauses briefly when you
+            scroll, click, or open a menu.</p>
         </fieldset>
         <fieldset>
           <legend>Assistant</legend>
@@ -300,6 +311,7 @@
             <select name="defaultSearchMode">
               <option value="fuzzy">Fuzzy</option>
               <option value="exact">Exact</option>
+              <option value="semantic">Semantic</option>
             </select>
           </label>
           <p class="hint">Fuzzy mode tolerates small spelling mistakes on words of 4+ characters without noisy subsequence matches.</p>

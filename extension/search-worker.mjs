@@ -16,6 +16,8 @@ let activeBackend = '';
 let idleTimer = null;
 let indexJobId = 0;
 let activeRunPromise = null;
+let activeIndexKey = '';
+let pendingStreamItems = [];
 let dbPromise = null;
 
 // In-memory vector index for the currently loaded video/post.
@@ -368,53 +370,71 @@ function normalizeFloat32(data) {
 
 async function indexComments({ requestId, modelKey, device, items }) {
   pauseIdleTimer();
-  const job = ++indexJobId;
+  const job = indexJobId;
   const spec = semanticModelSpec(modelKey);
+  activeIndexKey = spec.key + ':' + (device === 'wasm' ? 'wasm' : 'auto');
   if (memoryModelKey !== spec.key) {
     memoryIndex.clear();
     memoryModelKey = spec.key;
   }
 
-  const total = items.length;
+  const seenInJob = new Set();
+  let total = 0;
   const missing = [];
-  const lookupKeys = [];
-  const itemByKey = new Map();
 
-  for (const item of items) {
-    const hash = textHash(item.text);
-    const mem = memoryIndex.get(item.id);
-    if (mem && mem.hash === hash) continue;
-    const dbKey = spec.key + ':' + item.id + ':' + hash;
-    lookupKeys.push(dbKey);
-    itemByKey.set(dbKey, { ...item, hash, dbKey });
+  async function absorbItems(rawList) {
+    if (!Array.isArray(rawList) || !rawList.length) return true;
+    const lookupKeys = [];
+    const itemByKey = new Map();
+    for (const item of rawList) {
+      if (!item?.id || seenInJob.has(item.id)) continue;
+      seenInJob.add(item.id);
+      total++;
+      const hash = textHash(item.text);
+      const mem = memoryIndex.get(item.id);
+      if (mem && mem.hash === hash) continue;
+      const dbKey = spec.key + ':' + item.id + ':' + hash;
+      lookupKeys.push(dbKey);
+      itemByKey.set(dbKey, { ...item, hash, dbKey });
+    }
+    if (!lookupKeys.length) return true;
+    const cached = await idbGetMany(lookupKeys);
+    if (job !== indexJobId) return false;
+    const newlyMissing = [];
+    for (const [dbKey, item] of itemByKey.entries()) {
+      const hit = cached.get(dbKey);
+      if (hit?.q && Number.isFinite(hit.scale)) {
+        memoryIndex.set(item.id, {
+          q: hit.q instanceof Int8Array ? hit.q : new Int8Array(hit.q),
+          scale: hit.scale,
+          hash: item.hash,
+        });
+      } else {
+        newlyMissing.push(item);
+      }
+    }
+    if (newlyMissing.length) {
+      newlyMissing.sort((a, b) => a.text.length - b.text.length);
+      missing.push(...newlyMissing);
+    }
+    return true;
   }
 
-  const cached = await idbGetMany(lookupKeys);
-  if (job !== indexJobId) {
-    self.postMessage({ type: 'semantic-cancelled', requestId, done: total - itemByKey.size, total });
+  if (!await absorbItems(items)) {
+    self.postMessage({ type: 'semantic-cancelled', requestId, done: memoryIndex.size, total });
     return;
   }
-
-  for (const [dbKey, item] of itemByKey.entries()) {
-    const hit = cached.get(dbKey);
-    if (hit?.q && Number.isFinite(hit.scale)) {
-      memoryIndex.set(item.id, {
-        q: hit.q instanceof Int8Array ? hit.q : new Int8Array(hit.q),
-        scale: hit.scale,
-        hash: item.hash,
-      });
-    } else {
-      missing.push(item);
+  if (pendingStreamItems.length) {
+    const extra = pendingStreamItems.splice(0);
+    if (!await absorbItems(extra)) {
+      self.postMessage({ type: 'semantic-cancelled', requestId, done: memoryIndex.size, total });
+      return;
     }
   }
 
-  let done = total - missing.length;
+  let done = Math.max(0, total - missing.length);
   let backend = activeBackend || (device === 'wasm' ? 'CPU (WASM)' : 'WebGPU');
   if (missing.length > 0) {
-    // Group similarly sized comments together to avoid padding short comments to
-    // the length of an occasional long comment in the same Transformer batch.
-    missing.sort((a, b) => a.text.length - b.text.length);
-
     let loaded = await ensurePipeline(spec.key, device, (prog) => {
       if (job === indexJobId) {
         self.postMessage({ type: 'semantic-progress', requestId, ...prog, modelLabel: spec.label });
@@ -431,7 +451,19 @@ async function indexComments({ requestId, modelKey, device, items }) {
     const toStore = [];
     const now = Date.now();
     let i = 0;
-    while (i < missing.length) {
+    while (i < missing.length || pendingStreamItems.length > 0) {
+      if (pendingStreamItems.length > 0) {
+        const extra = pendingStreamItems.splice(0);
+        const beforeMiss = missing.length;
+        if (!await absorbItems(extra)) {
+          if (toStore.length) await idbPutMany(toStore.splice(0)).catch(() => {});
+          self.postMessage({ type: 'semantic-cancelled', requestId, done, total });
+          return;
+        }
+        const newlyCached = Math.max(0, extra.length - (missing.length - beforeMiss));
+        done = Math.min(total, done + newlyCached);
+        if (i >= missing.length) break;
+      }
       if (job !== indexJobId) {
         if (toStore.length) await idbPutMany(toStore.splice(0)).catch(() => {});
         self.postMessage({ type: 'semantic-cancelled', requestId, done, total });
@@ -552,7 +584,16 @@ self.onmessage = async (event) => {
       return;
     }
     if (type === 'semantic-index') {
+      const spec = semanticModelSpec(msg.modelKey);
+      const wantKey = spec.key + ':' + (msg.device === 'wasm' ? 'wasm' : 'auto');
+      // Incremental streaming append: feed newly arrived comments into the active indexing loop without restarting it.
+      if (msg.append === true && activeRunPromise && activeIndexKey === wantKey && Array.isArray(msg.items)) {
+        pendingStreamItems.push(...msg.items);
+        self.postMessage({ type: 'semantic-appended', requestId, queued: msg.items.length });
+        return;
+      }
       const ticket = ++indexJobId;
+      pendingStreamItems = [];
       await waitForActiveRun();
       if (ticket !== indexJobId) {
         self.postMessage({ type: 'semantic-cancelled', requestId, done: 0, total: msg.items?.length || 0 });
@@ -561,7 +602,10 @@ self.onmessage = async (event) => {
       const run = indexComments(msg);
       activeRunPromise = run;
       try { await run; } finally {
-        if (activeRunPromise === run) activeRunPromise = null;
+        if (activeRunPromise === run) {
+          activeRunPromise = null;
+          activeIndexKey = '';
+        }
         if (activePipeline) resetIdleTimer();
       }
       return;
@@ -578,12 +622,14 @@ self.onmessage = async (event) => {
     }
     if (type === 'semantic-cancel') {
       indexJobId++;
+      pendingStreamItems = [];
       await waitForActiveRun();
       self.postMessage({ type: 'semantic-cancel-ack', requestId });
       return;
     }
     if (type === 'semantic-reset-memory') {
       indexJobId++;
+      pendingStreamItems = [];
       await waitForActiveRun();
       memoryIndex.clear();
       return;

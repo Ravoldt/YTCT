@@ -4,6 +4,31 @@ const text = (value, limit = 4096) => typeof value === 'string' ? value.slice(0,
 const count = (value) => Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 const size = (value) => new Blob([JSON.stringify(value)]).size;
 
+function emoteUrl(value) {
+  try {
+    const url = new URL(text(value, 2048));
+    if (url.protocol !== 'https:' || url.port || url.username || url.password) return '';
+    if (cdn.has(url.hostname)) return url.href;
+    if (url.hostname === 'www.youtube.com' && /^\/s\/(?:gaming\/)?emoji\//.test(url.pathname)) return url.href;
+    return '';
+  } catch { return ''; }
+}
+
+function sanitizeEmotes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  let n = 0;
+  for (const [key, val] of Object.entries(raw)) {
+    if (n >= 40) break;
+    const token = text(key, 80).trim();
+    const url = emoteUrl(val);
+    if (!token || !url) continue;
+    out[token] = url;
+    n++;
+  }
+  return n > 0 ? out : null;
+}
+
 function mediaUrl(value) {
   try {
     const url = new URL(text(value, 2048));
@@ -64,15 +89,21 @@ export function normalizeEntry(key, input) {
     const id = text(comment?.id, 256);
     if (!id || seen.has(id) || typeof comment.text !== 'string') throw new Error('The export has invalid or duplicate comments.');
     seen.add(id);
+    const cleanLikes = (Number.isFinite(comment.likes) ? String(comment.likes) : text(comment.likes, 64)).trim() || '0';
+    const cleanReplyCount = (Number.isFinite(comment.replyCount) ? String(comment.replyCount) : text(comment.replyCount, 64)).trim();
+    const emotes = sanitizeEmotes(comment.emotes);
+    const seq = Number.isFinite(comment.seq) && comment.seq >= 0 ? Math.floor(comment.seq) : null;
     return {
       id, parent: text(comment.parent, 256) || null, text: text(comment.text, 32768),
       author: text(comment.author, 512), authorChannelId: text(comment.authorChannelId, 128),
       avatar: mediaUrl(comment.avatar), published: text(comment.published, 512),
-      likes: Number.isFinite(comment.likes) ? String(comment.likes) : text(comment.likes, 64),
-      replyCount: Number.isFinite(comment.replyCount) ? String(comment.replyCount) : text(comment.replyCount, 64),
+      likes: cleanLikes,
+      replyCount: cleanReplyCount,
+      ...(seq !== null ? { seq } : {}),
       ...(comment.hearted === true ? { hearted: true } : {}),
       ...(comment.isCreator === true ? { isCreator: true } : {}),
       ...(comment.edited === true || /\(edited\)/i.test(text(comment.published, 512)) ? { edited: true } : {}),
+      ...(emotes ? { emotes } : {}),
     };
   });
   const result = {
