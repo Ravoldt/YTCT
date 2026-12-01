@@ -26,21 +26,45 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <div id="video-tools" class="video-tools" hidden>
-    <div class="mode-toggle-group">
-      <label class="mode-toggle" title="Switch between all comments and timestamped comments">
-        <span class="mode-icon mode-icon-all" aria-hidden="true"></span>
-        <input id="timestamp-only" type="checkbox" role="switch" aria-label="Timestamped comments only">
-        <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
-        <span class="mode-icon mode-icon-time" aria-hidden="true"></span>
-      </label>
+    <div class="view-menu-group">
+      <div id="view-menu-wrap" class="view-menu-wrap">
+        <button id="view-menu-btn" class="view-menu-btn" type="button" aria-haspopup="menu" aria-expanded="false"
+          aria-controls="view-menu" title="Sort or switch comment view">
+          <svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 6H21M3 12H15M3 18H9" />
+          </svg>
+          <span id="view-menu-label">Top</span>
+        </button>
+        <div id="view-menu" class="view-menu" role="menu" aria-label="Comment view and sort" hidden>
+          <button type="button" class="view-menu-item" role="menuitemradio" data-view-mode="top" aria-checked="true">
+            <svg viewBox="0 0 24 24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 3H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2v4l4-4h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2h-4z" />
+              <line x1="7" y1="8" x2="15" y2="8" />
+              <line x1="7" y1="12" x2="15" y2="12" />
+            </svg>
+            <span>Top comments</span>
+          </button>
+          <button type="button" class="view-menu-item" role="menuitemradio" data-view-mode="newest" aria-checked="false">
+            <svg viewBox="0 0 24 24" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 12A8.5 8.5 0 1 0 6 6L3.5 8.5" />
+              <path d="M3.5 4v4.5H8m3.7-.5v5l3 2.75" />
+            </svg>
+            <span>Newest first</span>
+          </button>
+          <button type="button" id="view-mode-timestamps" class="view-menu-item" role="menuitemradio" data-view-mode="timestamps" aria-checked="false">
+            <svg viewBox="0 0 24 24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 3H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2v4l4-4h6a2 2 0 0 0 2-2v-3M7 8h5m-5 4h8" />
+              <circle transform="translate(0 -.4)" cx="19" cy="6" r="4" />
+              <path d="M18.8 3.8v2l1.5 1" stroke-width="1.3" />
+            </svg>
+            <span>Timestamps</span>
+          </button>
+        </div>
+      </div>
+      <input id="timestamp-only" type="checkbox" hidden aria-hidden="true" tabindex="-1">
       <span id="playhead-time" class="playhead-time" hidden></span>
     </div>
     <div class="video-tools-right">
-      <div id="feed-sort-group" class="sort-group" role="group" aria-label="Sort comments">
-        <button type="button" data-feed-sort="top" aria-pressed="true">Top</button>
-        <button type="button" data-feed-sort="newest" aria-pressed="false">Newest</button>
-      </div>
-      <button id="auto-scroll-btn" class="pill" type="button" aria-pressed="false" hidden>Auto-scroll</button>
       <button id="follow" class="pill" type="button" aria-pressed="false" disabled>Sync to video time</button>
     </div>
   </div>
@@ -70,7 +94,7 @@
     <div class="progress-track"><div id="embed-progress-fill" class="progress-fill"></div></div>
   </div>
   <div id="search-diagnostic" class="search-diagnostic" role="status" hidden></div>
-  <main id="comments" aria-label="Comments and replies" tabindex="0"></main>
+  <main id="comments" aria-label="Comments and replies" tabindex="0"><div id="comments-inner" class="comments-inner"></div></main>
 
   <section id="filter-drawer" class="filter-drawer" aria-label="Comment filters" hidden>
     <div class="drawer-head">
@@ -268,8 +292,10 @@
               required></label>
           <label>Stack nearby timestamped comments <input name="stackComments" type="checkbox"></label>
           <label>Stack window (seconds) <input name="stackWindow" type="number" min="0" max="60" required></label>
-          <label>Smooth auto-scroll (outside timestamp mode) <input name="autoScrollEnabled" type="checkbox"></label>
+          <label>Auto-scroll comments (outside timestamp mode) <input name="autoScrollEnabled" type="checkbox"></label>
           <label>Auto-scroll reading speed (WPM) <input name="autoScrollWpm" type="number" min="60" max="600" step="10"
+              required></label>
+          <label>Auto-scroll transition duration (ms) <input name="autoScrollDurationMs" type="number" min="100" max="2000" step="50"
               required></label>
           <p class="hint">Highlight times are measured in real seconds regardless of playback speed. When theater mode
             linking is on, toggling theater mode opens and closes the side panel. Auto-scroll pauses briefly when you

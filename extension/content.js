@@ -293,7 +293,8 @@
 
   function stateForPanel() {
     return { event: 'page', key: source?.mounted ? source.key : '', pageId: source?.pageId, title: title(),
-      progress: source?.progress, media: mediaTime(), dark: document.documentElement?.hasAttribute('dark') };
+      progress: source?.progress, media: mediaTime(), dark: document.documentElement?.hasAttribute('dark'),
+      visible: document.visibilityState === 'visible' };
   }
 
   function scanSource() {
@@ -654,7 +655,8 @@
       });
       const icon = svg('svg', {
         viewBox: '0 0 24 24', width: 24, height: 24, fill: 'none',
-        stroke: 'currentColor', 'stroke-width': 1.5, 'aria-hidden': true,
+        stroke: 'currentColor', 'stroke-width': 1.5,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': true,
       });
       icon.append(
         svg('path', { d: 'M13 3H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2v4l4-4h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2h-4z' }),
@@ -1202,7 +1204,9 @@
   });
   window.addEventListener('load', () => scheduleCollection(scanSource()), { once: true });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') scheduleCollection(source);
+    const isVisible = document.visibilityState === 'visible';
+    if (isVisible) scheduleCollection(source);
+    if (source?.mounted) sendAll({ event: 'visibility', key: source.key, visible: isVisible });
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();

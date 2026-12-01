@@ -6,6 +6,110 @@ import {
 
 const { commentTimestamps, parseLikes, timelineFor, activeTimestamps, sidebarPreview, sourceLink, formatDuration } = YTCT;
 const PAGE_SIZE = 45;
+export const AUTO_SCROLL_EASING = 'cubic-bezier(0.40, 0.00, 0.20, 1.00)';
+
+export function computeSteppedAutoScrollPlan({
+  items = [],
+  viewportTop = 0,
+  viewportBottom = 400,
+  scrollTop = 0,
+  maxScrollTop = 0,
+  wpm = 200,
+  durationMs = 500,
+  carryMs = 0,
+} = {}) {
+  const remainingScroll = Math.max(0, maxScrollTop - scrollTop);
+  if (remainingScroll <= 1) {
+    return { done: true, deltaY: 0, pauseMs: 0, carryMs: 0, bundledCount: 0, chunked: false };
+  }
+  const speedWpm = Math.max(60, Math.min(600, Number(wpm) || 200));
+  const animMs = Math.max(100, Math.min(2000, Number(durationMs) || 500));
+  const viewportHeight = Math.max(120, viewportBottom - viewportTop);
+  const margin = 8;
+  const maxStep = Math.max(80, Math.floor(viewportHeight * 0.72));
+  const minPauseMs = Math.max(700, Math.min(1800, Math.round(animMs * 1.4)));
+  const minCycleMs = animMs + minPauseMs;
+  const maxPauseMs = 25000;
+  const clampedCarry = Math.max(-1500, Math.min(1500, Number(carryMs) || 0));
+
+  const firstIdx = items.findIndex((it) => it.bottom > viewportBottom - 2);
+  if (firstIdx < 0) {
+    return {
+      done: false,
+      deltaY: Math.min(remainingScroll, maxStep),
+      pauseMs: minPauseMs,
+      carryMs: 0,
+      bundledCount: 1,
+      chunked: false,
+    };
+  }
+
+  const first = items[firstIdx];
+  const firstNeeded = Math.max(1, Math.ceil(first.bottom - viewportBottom + margin));
+
+  // Single large comment taller than one step: advance in readable viewport chunks
+  // with pause time scaled to the visible fraction revealed.
+  if (firstNeeded > maxStep) {
+    const deltaY = Math.min(remainingScroll, maxStep);
+    const revealedFrac = Math.max(0.15, Math.min(1, deltaY / Math.max(1, first.height)));
+    const chunkWords = Math.max(4, Math.max(1, first.words) * revealedFrac);
+    const idealCycleMs = (chunkWords / speedWpm) * 60000 + clampedCarry;
+    const rawPause = idealCycleMs - animMs;
+    const pauseMs = Math.round(Math.max(minPauseMs, Math.min(maxPauseMs, rawPause)));
+    const nextCarry = Math.max(-1500, Math.min(1500, Math.round(rawPause - pauseMs)));
+    return { done: false, deltaY, pauseMs, carryMs: nextCarry, bundledCount: 1, chunked: true };
+  }
+
+  // Normal or short comments: bundle consecutive very-short comments into a single smooth step
+  // so text always stays stationary long enough to read while averaging the configured WPM.
+  let endIdx = firstIdx;
+  let targetBottom = first.bottom;
+  let totalWords = Math.max(1, first.words);
+  let idealCycleMs = (totalWords / speedWpm) * 60000 + clampedCarry;
+
+  while (idealCycleMs < minCycleMs && endIdx + 1 < items.length) {
+    const candidate = items[endIdx + 1];
+    const candidateNeeded = Math.ceil(candidate.bottom - viewportBottom + margin);
+    if (candidateNeeded > maxStep) break;
+    endIdx++;
+    targetBottom = candidate.bottom;
+    totalWords += Math.max(1, candidate.words);
+    idealCycleMs = (totalWords / speedWpm) * 60000 + clampedCarry;
+  }
+
+  const rawDelta = Math.max(1, Math.ceil(targetBottom - viewportBottom + margin));
+  const deltaY = Math.min(remainingScroll, maxStep, rawDelta);
+  const rawPause = idealCycleMs - animMs;
+  const pauseMs = Math.round(Math.max(minPauseMs, Math.min(maxPauseMs, rawPause)));
+  const nextCarry = Math.max(-1500, Math.min(1500, Math.round(rawPause - pauseMs)));
+
+  return {
+    done: false,
+    deltaY,
+    pauseMs,
+    carryMs: nextCarry,
+    bundledCount: endIdx - firstIdx + 1,
+    chunked: false,
+  };
+}
+
+function readTranslateY(element) {
+  if (!element || typeof getComputedStyle !== 'function') return 0;
+  try {
+    const transform = getComputedStyle(element).transform;
+    if (!transform || transform === 'none') return 0;
+    if (typeof DOMMatrixReadOnly === 'function') {
+      const m = new DOMMatrixReadOnly(transform);
+      return Number.isFinite(m.m42) ? m.m42 : 0;
+    }
+    const m2d = /^matrix\(([^)]+)\)$/.exec(transform);
+    if (m2d) {
+      const parts = m2d[1].split(',').map(Number);
+      return Number.isFinite(parts[5]) ? parts[5] : 0;
+    }
+  } catch {}
+  return 0;
+}
 
 function escapeRegExp(text) {
   return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -224,19 +328,22 @@ function exceedsClampLines(node) {
 }
 
 export class CommentsView {
-  constructor({ list, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null }) {
-    Object.assign(this, { list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies });
+  constructor({ list, inner = null, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null, onFollowChange = null }) {
+    Object.assign(this, { list, inner: inner || list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies, onFollowChange });
     this.settings = YTCT.settingsDefaults;
     this.lastWidth = 0;
     this.resizeFrame = 0;
+    this.activeScrollAnim = null;
     this.reset('');
     // Timestamp-only mode is the one place playback following is on by default.
     timestampOnly.addEventListener('change', () => {
+      this.cancelAutoScrollAnimation();
       this.setFollow(timestampOnly.checked);
       this.updatePlayhead();
       this.filter();
     });
     follow.addEventListener('click', () => {
+      if (!this.timestampOnly.checked) return;
       this.clearFocused();
       this.setFollow(true);
       this.tick(this.media, true);
@@ -289,7 +396,7 @@ export class CommentsView {
     for (const item of this.visible.slice(start, end)) {
       fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
     }
-    this.list.append(fragment);
+    this.inner.append(fragment);
     this.updateMarks();
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
@@ -310,7 +417,7 @@ export class CommentsView {
       fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
     }
     this.holdScroll();
-    this.list.prepend(fragment);
+    this.inner.prepend(fragment);
     this.updateMarks();
     const addedHeight = this.list.scrollHeight - prevHeight;
     if (addedHeight > 0) this.list.scrollTop = prevTop + addedHeight;
@@ -411,8 +518,11 @@ export class CommentsView {
     const margin = 8;
     let next = this.list.scrollTop;
     if (lookAhead) {
-      const container = element.closest?.('.stack-group, .thread') || target;
-      const nextEl = container.nextElementSibling;
+      const container = element.closest?.('.thread') || target;
+      let nextEl = container.nextElementSibling;
+      if (!nextEl && container.parentElement?.classList?.contains('stack-group')) {
+        nextEl = container.parentElement.nextElementSibling;
+      }
       const nextRect = nextEl?.getBoundingClientRect();
       const nextHeight = nextRect && nextRect.height > 0 ? nextRect.height : 84;
       const maxReserve = Math.max(72, Math.floor(listRect.height * 0.48));
@@ -443,48 +553,117 @@ export class CommentsView {
     this.expectedScrollTop = this.list.scrollTop;
   }
 
-  stepAutoScroll(dtSec, wpm = 200) {
-    if (!this.entry || !this.visible?.length || !Number.isFinite(dtSec) || dtSec <= 0) return false;
-    const maxTop = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
-    if (maxTop <= 0) return false;
-    if (this.list.scrollTop >= maxTop - 1) {
-      if (!this.checkAutoLoad()) return false;
+  cancelAutoScrollAnimation() {
+    const anim = this.activeScrollAnim;
+    if (!anim) return;
+    this.activeScrollAnim = null;
+    // Freeze the scroll position at the exact interrupted frame so cancellation never snaps.
+    const remY = readTranslateY(this.inner);
+    if (remY > 0.5) {
+      this.holdScroll();
+      this.list.scrollTop = Math.max(0, this.list.scrollTop - remY);
+      this.expectedScrollTop = this.list.scrollTop;
     }
-    const speedWpm = Math.max(60, Math.min(600, Number(wpm) || 200));
-    const listRect = this.list.getBoundingClientRect();
-    const readY = listRect.top + Math.min(120, listRect.height * 0.35);
-    let activeRow = null;
+    try { anim.cancel(); } catch {}
+  }
+
+  measureAutoScrollItems() {
+    const items = [];
     for (const row of this.nodes.values()) {
       const rect = row.element.getBoundingClientRect();
-      if (rect.bottom > readY && rect.top <= listRect.bottom) {
-        activeRow = { row, rect };
-        break;
+      if (!rect || rect.height <= 0) continue;
+      const rawText = row.text?.textContent || row.record?.text || '';
+      const totalWords = Math.max(1, rawText.trim().split(/\s+/).filter(Boolean).length);
+      let visibleWords = totalWords;
+      if (row.text?.classList?.contains('clamped') && row.text.clientHeight > 0 && row.text.scrollHeight > row.text.clientHeight + 2) {
+        const frac = Math.max(0.05, Math.min(1, row.text.clientHeight / row.text.scrollHeight));
+        visibleWords = Math.max(4, Math.round(totalWords * frac));
+      }
+      items.push({ top: rect.top, bottom: rect.bottom, height: rect.height, words: visibleWords });
+    }
+    items.sort((a, b) => a.top - b.top);
+    return items;
+  }
+
+  async stepOneCommentAutoScroll({ wpm = 200, durationMs = 500 } = {}) {
+    if (!this.entry || !this.visible?.length) return { done: true, cancelled: false, pauseMs: 0 };
+    this.cancelAutoScrollAnimation();
+    this.checkAutoLoad();
+    const listRect = this.list.getBoundingClientRect();
+    const maxScrollTop = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+    let plan = computeSteppedAutoScrollPlan({
+      items: this.measureAutoScrollItems(),
+      viewportTop: listRect.top,
+      viewportBottom: listRect.bottom,
+      scrollTop: this.list.scrollTop,
+      maxScrollTop,
+      wpm,
+      durationMs,
+      carryMs: this.autoScrollCarryMs || 0,
+    });
+    if (plan.done) {
+      if (!this.checkAutoLoad()) return { done: true, cancelled: false, pauseMs: 0 };
+      const retryMax = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+      plan = computeSteppedAutoScrollPlan({
+        items: this.measureAutoScrollItems(),
+        viewportTop: listRect.top,
+        viewportBottom: listRect.bottom,
+        scrollTop: this.list.scrollTop,
+        maxScrollTop: retryMax,
+        wpm,
+        durationMs,
+        carryMs: this.autoScrollCarryMs || 0,
+      });
+      if (plan.done) return { done: true, cancelled: false, pauseMs: 0 };
+    }
+    this.autoScrollCarryMs = plan.carryMs;
+    const beforeTop = this.list.scrollTop;
+    const liveMax = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+    this.holdScroll();
+    this.list.scrollTop = Math.min(liveMax, beforeTop + plan.deltaY);
+    const actualDelta = this.list.scrollTop - beforeTop;
+    this.expectedScrollTop = this.list.scrollTop;
+    if (actualDelta <= 0) return { done: true, cancelled: false, pauseMs: 0 };
+
+    const animDuration = Math.max(100, Math.min(2000, Number(durationMs) || 500));
+    if (typeof this.inner.animate === 'function') {
+      const anim = this.inner.animate(
+        [
+          { transform: `translateY(${actualDelta}px)` },
+          { transform: 'translateY(0px)' },
+        ],
+        {
+          duration: animDuration,
+          easing: AUTO_SCROLL_EASING,
+          fill: 'both',
+        },
+      );
+      this.activeScrollAnim = anim;
+      try {
+        await anim.finished;
+      } catch {
+        return { done: false, cancelled: true, pauseMs: 0 };
+      } finally {
+        if (this.activeScrollAnim === anim) {
+          this.activeScrollAnim = null;
+          try { anim.cancel(); } catch {}
+        }
       }
     }
-    let targetPxPerSec = (speedWpm / 200) * 34;
-    if (activeRow) {
-      const text = activeRow.row.text?.textContent || activeRow.row.record?.text || '';
-      const words = Math.max(6, text.trim().split(/\s+/).filter(Boolean).length);
-      const height = Math.max(40, activeRow.rect.height);
-      const readSeconds = Math.max(0.5, (words / speedWpm) * 60);
-      targetPxPerSec = Math.max(10, Math.min(180, height / readSeconds));
-    }
-    const alpha = Math.min(1, dtSec * 3.5);
-    this.autoScrollVelocity = this.autoScrollVelocity
-      ? this.autoScrollVelocity + (targetPxPerSec - this.autoScrollVelocity) * alpha
-      : targetPxPerSec;
-    this.autoScrollRemainder = (this.autoScrollRemainder || 0) + this.autoScrollVelocity * Math.min(0.1, dtSec);
-    if (this.autoScrollRemainder >= 1) {
-      const step = Math.floor(this.autoScrollRemainder);
-      this.autoScrollRemainder -= step;
-      this.list.scrollTop = Math.min(Math.max(0, this.list.scrollHeight - this.list.clientHeight), this.list.scrollTop + step);
-      this.checkAutoLoad();
-    }
-    return true;
+    this.checkAutoLoad();
+    return {
+      done: false,
+      cancelled: false,
+      deltaY: actualDelta,
+      pauseMs: plan.pauseMs,
+      bundledCount: plan.bundledCount,
+      chunked: plan.chunked,
+    };
   }
 
   reset(key) {
     this.activeTimers ||= new Map();
+    this.cancelAutoScrollAnimation();
     this.clearHighlight();
     this.clearFocused();
     Object.assign(this, {
@@ -494,7 +673,7 @@ export class CommentsView {
       matchInfo: new Map(), datasetStats: null, lastDiagnosis: null, highlightRegex: null, highlightKey: '',
       media: null, active: new Map(), lastHighlightedId: null, focused: null, focusedTimer: null, jumpReply: null,
       first: 0, last: PAGE_SIZE, entry: null, scrollGuard: 0, expectedScrollTop: null,
-      isStreaming: false, autoScrollRemainder: 0, autoScrollVelocity: 0,
+      isStreaming: false, autoScrollCarryMs: 0,
     });
     this.expanded = new Map();
     this.expandedStacks = new Set();
@@ -509,17 +688,32 @@ export class CommentsView {
     this.follow.disabled = true;
     this.setScale(this.settings.fontScale);
     this.count.textContent = '';
-    this.list.replaceChildren();
+    this.inner.replaceChildren();
     this.onFilterChange?.({
       total: 0, matchedThreads: 0, matchedRecords: 0, diagnosis: null,
-      effectiveSort: 'likes', feedSort: this.feedSort, hasQuery: false, hasFilters: false, stats: null,
+      effectiveSort: 'likes', feedSort: this.feedSort, viewMode: this.getViewMode(),
+      hasQuery: false, hasFilters: false, stats: null,
     });
   }
 
-  load(entry, { streaming = false, completedReplyParents = null } = {}) {
+  load(entry, { streaming = false, completedReplyParents = null, preserveScroll = false } = {}) {
     if (!streaming && !this.isStreaming && this.entry === entry) return;
     const hadEntry = !!this.entry && this.records.length > 0;
     const wasStreaming = this.isStreaming;
+    const keepPosition = hadEntry && (preserveScroll || streaming || wasStreaming);
+    let anchorId = null;
+    let anchorBeforeTop = null;
+    if (keepPosition && preserveScroll && this.list.scrollTop > 24) {
+      const listRect = this.list.getBoundingClientRect();
+      for (const [id, row] of this.nodes.entries()) {
+        const rect = row.element.getBoundingClientRect();
+        if (rect.bottom > listRect.top + 4 && rect.top < listRect.bottom) {
+          anchorId = id;
+          anchorBeforeTop = rect.top;
+          break;
+        }
+      }
+    }
     this.isStreaming = !!streaming;
     if (completedReplyParents) {
       for (const pid of completedReplyParents) {
@@ -554,14 +748,45 @@ export class CommentsView {
       !entry?.snapshot && !!entry?.markdown,
       parseLikes,
     );
-    this.follow.disabled = !this.timeline.length;
+    if (this.timestampOnly.checked) this.follow.disabled = !this.timeline.length;
     if (!this.timeline.length) this.setFollow(false);
-    this.filter({ preserveScroll: hadEntry && (streaming || wasStreaming) });
+    this.filter({ preserveScroll: keepPosition });
+    if (anchorId && anchorBeforeTop !== null) {
+      const afterEl = this.nodes.get(anchorId)?.element;
+      if (afterEl) {
+        const delta = afterEl.getBoundingClientRect().top - anchorBeforeTop;
+        if (Math.abs(delta) >= 1) {
+          this.holdScroll();
+          this.list.scrollTop = Math.max(0, this.list.scrollTop + delta);
+          this.expectedScrollTop = this.list.scrollTop;
+        }
+      }
+    }
+  }
+
+  getViewMode() {
+    return this.timestampOnly.checked ? 'timestamps' : this.feedSort;
+  }
+
+  setViewMode(nextMode) {
+    const normalized = nextMode === 'timestamps' && this.key.startsWith('video:')
+      ? 'timestamps'
+      : nextMode === 'newest' ? 'newest' : 'top';
+    const wantTs = normalized === 'timestamps';
+    const nextFeed = wantTs ? this.feedSort : normalized;
+    if (this.timestampOnly.checked === wantTs && this.feedSort === nextFeed) return;
+    this.cancelAutoScrollAnimation();
+    this.timestampOnly.checked = wantTs;
+    this.feedSort = nextFeed;
+    this.setFollow(wantTs);
+    this.updatePlayhead();
+    this.filter();
   }
 
   setFeedSort(next) {
     const sort = next === 'newest' ? 'newest' : 'top';
     if (this.feedSort === sort) return;
+    this.cancelAutoScrollAnimation();
     this.feedSort = sort;
     this.filter();
   }
@@ -637,8 +862,12 @@ export class CommentsView {
       this.jumpReply = null;
       if (changed) this.updateMarks();
     }
-    this.follow.textContent = enabled ? 'Synced to video' : 'Sync to video time';
-    this.follow.setAttribute('aria-pressed', String(enabled));
+    if (this.timestampOnly.checked) {
+      this.follow.textContent = enabled ? 'Synced to video' : 'Sync to video time';
+      this.follow.setAttribute('aria-pressed', String(enabled));
+      this.follow.disabled = !this.timeline.length;
+    }
+    if (changed) this.onFollowChange?.(enabled);
   }
 
   clearFocused() {
@@ -676,6 +905,7 @@ export class CommentsView {
 
   filter({ preserveScroll = false } = {}) {
     if (!preserveScroll) {
+      this.cancelAutoScrollAnimation();
       this.clearHighlight();
       this.fullThreads = new Set();
     }
@@ -888,6 +1118,7 @@ export class CommentsView {
       diagnosis: this.lastDiagnosis,
       effectiveSort,
       feedSort: this.feedSort,
+      viewMode: this.getViewMode(),
       hasQuery: !!q,
       hasFilters,
       stats,
@@ -1024,10 +1255,11 @@ export class CommentsView {
   }
 
   showEmpty(message) {
+    this.cancelAutoScrollAnimation();
     const label = document.createElement('p');
     label.className = 'empty';
     label.textContent = message;
-    this.list.replaceChildren(label);
+    this.inner.replaceChildren(label);
   }
 
   render(preserve = true) {
@@ -1043,7 +1275,7 @@ export class CommentsView {
       fragment.append(item.kind === 'stack' ? this.renderStack(item) : this.renderThread(item.thread));
     }
     this.holdScroll();
-    this.list.replaceChildren(fragment);
+    this.inner.replaceChildren(fragment);
     if (preserve) this.list.scrollTop = top;
     this.expectedScrollTop = this.list.scrollTop;
     this.lastWidth = this.list.clientWidth || this.lastWidth;

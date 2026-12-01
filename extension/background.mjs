@@ -100,6 +100,7 @@ function normalizeSettings(raw = {}) {
     linkTheater: s.linkTheater === true,
     autoScrollEnabled: s.autoScrollEnabled === true,
     autoScrollWpm: bounded(s.autoScrollWpm, 200, 60, 600),
+    autoScrollDurationMs: bounded(s.autoScrollDurationMs, 500, 100, 2000),
     defaultSearchMode: ['exact', 'fuzzy', 'semantic'].includes(s.defaultSearchMode) ? s.defaultSearchMode : 'fuzzy',
     semanticSearchEnabled: s.semanticSearchEnabled === true,
     semanticModel: ['arctic-xs', 'bge-small', 'e5-multi'].includes(s.semanticModel) ? s.semanticModel : 'arctic-xs',

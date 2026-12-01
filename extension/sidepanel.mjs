@@ -119,10 +119,16 @@ let countCheckInFlight = false;
 let lastCountCheckAt = 0;
 let toastTimer = null;
 let semanticQueuedIds = new Set();
+let viewMenuOpen = false;
 let autoScrollUserPaused = false;
 let autoScrollPausedUntil = 0;
-let autoScrollFrame = 0;
-let autoScrollLastTs = 0;
+let autoScrollTimer = null;
+let autoScrollInFlight = false;
+let autoScrollRunId = 0;
+let tabWindowId = null;
+let tabIsActive = true;
+let tabWindowFocused = true;
+let pageTabVisible = true;
 let settingsTab = 'general';
 let history = [];
 let historyDestination = '';
@@ -151,14 +157,18 @@ function setLlmConfig(next) {
   clearTelemetry();
 }
 
-const viewer = new CommentsView({
-  list: byId('comments'), count: byId('count'), follow: byId('follow'),
+let viewer = null;
+viewer = new CommentsView({
+  list: byId('comments'), inner: byId('comments-inner'), count: byId('count'), follow: byId('follow'),
   timestampOnly: byId('timestamp-only'), playhead: byId('playhead-time'),
   seek: (seconds) => tab('seek', { seconds }),
   onFilterChange: (summary) => {
     lastFilterSummary = summary;
     renderSearchMetaAndDiagnostics();
-    updateFeedToolsUi();
+    if (viewer) updateFeedToolsUi();
+  },
+  onFollowChange: () => {
+    if (viewer) updateFeedToolsUi();
   },
   onRequestReplies: (commentId) => {
     tab('prioritize-replies', { commentId }).catch(() => {});
@@ -215,69 +225,139 @@ function resolveDefaultSearchMode(s = settings) {
   return 'fuzzy';
 }
 
-function pauseAutoScrollForInteraction(ms = 5000) {
-  autoScrollPausedUntil = Math.max(autoScrollPausedUntil, performance.now() + ms);
+function setViewMenuOpen(open) {
+  const next = !!open && !!state;
+  if (viewMenuOpen === next) return;
+  viewMenuOpen = next;
+  const menu = byId('view-menu');
+  const btn = byId('view-menu-btn');
+  if (menu) menu.hidden = !viewMenuOpen;
+  if (btn) btn.setAttribute('aria-expanded', String(viewMenuOpen));
+  syncAutoScrollLoop();
 }
 
-function shouldAutoScrollNow(now) {
+function canAutoScrollNow() {
   if (closing || !state?.entry || !settings.autoScrollEnabled || autoScrollUserPaused) return false;
   if (byId('timestamp-only').checked) return false;
   if (mode !== 'search') return false;
-  if (dialog.open || filterDrawerOpen || telemetryDrawerOpen || askHistoryOpen) return false;
-  if (document.visibilityState === 'hidden') return false;
-  if (now < autoScrollPausedUntil) return false;
+  if (viewMenuOpen || dialog.open || filterDrawerOpen || telemetryDrawerOpen || askHistoryOpen) return false;
+  if (!tabIsActive || !tabWindowFocused || !pageTabVisible || document.visibilityState === 'hidden') return false;
   return true;
 }
 
-function tickAutoScroll(ts) {
-  autoScrollFrame = 0;
-  if (closing || !settings.autoScrollEnabled || autoScrollUserPaused) {
-    autoScrollLastTs = 0;
-    return;
+async function refreshTabForegroundState() {
+  if (!(tabId > 0)) return;
+  try {
+    const info = await chrome.tabs.get(tabId);
+    tabWindowId = info.windowId;
+    tabIsActive = !!info.active;
+    if (typeof chrome.windows?.get === 'function' && Number.isInteger(tabWindowId)) {
+      const win = await chrome.windows.get(tabWindowId);
+      tabWindowFocused = !!win.focused;
+    }
+  } catch {
+    // Ignore transient tab/window query errors during navigation or close.
   }
-  const dt = autoScrollLastTs ? Math.min(0.1, (ts - autoScrollLastTs) / 1000) : 0;
-  autoScrollLastTs = ts;
-  if (dt > 0 && shouldAutoScrollNow(ts)) {
-    viewer.stepAutoScroll(dt, settings.autoScrollWpm);
-  }
-  autoScrollFrame = requestAnimationFrame(tickAutoScroll);
+  syncAutoScrollLoop();
 }
 
-function syncAutoScrollLoop() {
-  const want = !closing && !!settings.autoScrollEnabled && !autoScrollUserPaused;
-  if (want && !autoScrollFrame && typeof requestAnimationFrame === 'function') {
-    autoScrollLastTs = 0;
-    autoScrollFrame = requestAnimationFrame(tickAutoScroll);
-  } else if (!want && autoScrollFrame && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(autoScrollFrame);
-    autoScrollFrame = 0;
-    autoScrollLastTs = 0;
+function stopAutoScrollActivity() {
+  autoScrollRunId++;
+  clearTimeout(autoScrollTimer);
+  autoScrollTimer = null;
+  autoScrollInFlight = false;
+  viewer?.cancelAutoScrollAnimation();
+}
+
+function scheduleAutoScrollStep(delayMs = null) {
+  clearTimeout(autoScrollTimer);
+  autoScrollTimer = null;
+  if (!canAutoScrollNow() || autoScrollInFlight) return;
+  const waitInteraction = Math.max(0, autoScrollPausedUntil - performance.now());
+  const delay = Math.max(waitInteraction, delayMs !== null ? delayMs : 900);
+  const runId = ++autoScrollRunId;
+  autoScrollTimer = setTimeout(async () => {
+    autoScrollTimer = null;
+    if (runId !== autoScrollRunId || !canAutoScrollNow()) return;
+    const remainingInteraction = autoScrollPausedUntil - performance.now();
+    if (remainingInteraction > 20) {
+      scheduleAutoScrollStep(remainingInteraction);
+      return;
+    }
+    autoScrollInFlight = true;
+    try {
+      const result = await viewer.stepOneCommentAutoScroll({
+        wpm: settings.autoScrollWpm || 200,
+        durationMs: settings.autoScrollDurationMs || 500,
+      });
+      if (runId !== autoScrollRunId) return;
+      autoScrollInFlight = false;
+      if (result?.cancelled || !canAutoScrollNow()) return;
+      if (result?.done) {
+        if (state?.entry?.streaming) scheduleAutoScrollStep(1500);
+        return;
+      }
+      scheduleAutoScrollStep(result.pauseMs);
+    } catch {
+      if (runId === autoScrollRunId) autoScrollInFlight = false;
+    }
+  }, delay);
+}
+
+function pauseAutoScrollForInteraction(ms = 5000) {
+  if (!settings.autoScrollEnabled) return;
+  autoScrollPausedUntil = Math.max(autoScrollPausedUntil, performance.now() + ms);
+  stopAutoScrollActivity();
+  if (canAutoScrollNow()) scheduleAutoScrollStep(ms);
+}
+
+function syncAutoScrollLoop(immediateDelay = null) {
+  if (!canAutoScrollNow()) {
+    stopAutoScrollActivity();
+    return;
+  }
+  if (!autoScrollInFlight && !autoScrollTimer) {
+    scheduleAutoScrollStep(immediateDelay !== null ? immediateDelay : 900);
   }
 }
 
 function updateFeedToolsUi() {
-  const feedSortGroup = byId('feed-sort-group');
-  const autoScrollBtn = byId('auto-scroll-btn');
-  const isTimestamp = byId('timestamp-only').checked;
-  const hasSearchQuery = mode === 'search' && !!query.value.trim();
-  if (feedSortGroup) {
-    const showFeedSort = !!state && !isTimestamp && !hasSearchQuery;
-    feedSortGroup.hidden = !showFeedSort;
-    if (showFeedSort) {
-      for (const btn of feedSortGroup.querySelectorAll('button[data-feed-sort]')) {
-        btn.setAttribute('aria-pressed', String(btn.dataset.feedSort === viewer.feedSort));
-      }
-    }
+  if (!viewer) return;
+  const isVideo = !!state?.key.startsWith('video:');
+  const viewMode = viewer.getViewMode();
+  const isTimestamp = viewMode === 'timestamps';
+  const labelEl = byId('view-menu-label');
+  if (labelEl) {
+    labelEl.textContent = isTimestamp ? 'Timestamps' : viewMode === 'newest' ? 'Newest' : 'Top';
   }
-  if (autoScrollBtn) {
-    const showBtn = !!state && !!settings.autoScrollEnabled && !isTimestamp && mode === 'search';
-    autoScrollBtn.hidden = !showBtn;
-    const active = !autoScrollUserPaused;
-    autoScrollBtn.setAttribute('aria-pressed', String(active));
-    autoScrollBtn.textContent = active ? 'Auto-scroll' : 'Auto-scroll paused';
-    autoScrollBtn.title = active
-      ? 'Pause smooth auto-scroll (' + (settings.autoScrollWpm || 200) + ' WPM)'
-      : 'Resume smooth auto-scroll';
+  const tsOption = byId('view-mode-timestamps');
+  if (tsOption) tsOption.hidden = !isVideo;
+  for (const item of byId('view-menu')?.querySelectorAll('[data-view-mode]') || []) {
+    item.setAttribute('aria-checked', String(item.dataset.viewMode === viewMode));
+  }
+  const followBtn = byId('follow');
+  if (followBtn) {
+    if (isTimestamp) {
+      followBtn.hidden = !isVideo;
+      followBtn.disabled = !viewer.timeline.length;
+      const synced = !!viewer.following;
+      followBtn.textContent = synced ? 'Synced to video' : 'Sync to video time';
+      followBtn.setAttribute('aria-pressed', String(synced));
+      followBtn.title = synced
+        ? 'Comments are synced to video playback'
+        : 'Jump and sync comments to video playback';
+    } else {
+      const showAutoScroll = !!state?.entry && !!settings.autoScrollEnabled && mode === 'search';
+      followBtn.hidden = !showAutoScroll;
+      followBtn.disabled = !showAutoScroll;
+      const active = !autoScrollUserPaused;
+      followBtn.setAttribute('aria-pressed', String(active));
+      followBtn.textContent = active ? 'Pause auto-scroll' : 'Resume auto-scroll';
+      const wpmLabel = (settings.autoScrollWpm || 200) + ' WPM';
+      followBtn.title = active
+        ? 'Pause auto-scroll (' + wpmLabel + ')'
+        : 'Resume auto-scroll (' + wpmLabel + ')';
+    }
   }
   syncAutoScrollLoop();
 }
@@ -1170,6 +1250,31 @@ function countBaseline(entry) {
   return Math.max(reported, loaded);
 }
 
+function canAutoRefreshNewest(current) {
+  if (!current || state !== current || !current.entry || current.entry.streaming) return false;
+  if (current.progress?.running || current.autoRefreshInFlight) return false;
+  if (viewer?.getViewMode() !== 'newest') return false;
+  const snap = current.entry.snapshot;
+  if (!snap?.comments?.length || snap.collection?.status === 'partial' || snap.collection?.limitReached) return false;
+  return true;
+}
+
+function maybeAutoRefreshNewest(current, liveCount = 0) {
+  if (!canAutoRefreshNewest(current)) return false;
+  const baseline = countBaseline(current.entry);
+  const targetLive = Number(liveCount) || (baseline + newCommentsCount);
+  if (targetLive <= baseline) return false;
+  if (targetLive <= (current.lastAutoRefreshLiveCount || 0)) return false;
+  if (Date.now() - (current.lastAutoRefreshAt || 0) < 30000) return false;
+  current.lastAutoRefreshLiveCount = targetLive;
+  current.lastAutoRefreshAt = Date.now();
+  current.autoRefreshInFlight = true;
+  collect(false, { autoRefresh: true }).finally(() => {
+    if (current) current.autoRefreshInFlight = false;
+  });
+  return true;
+}
+
 async function checkNewComments(current, { minIntervalMs = 0 } = {}) {
   if (!current || state !== current || !current.entry || current.entry.streaming || current.progress?.running || countCheckInFlight) return;
   const now = Date.now();
@@ -1186,6 +1291,7 @@ async function checkNewComments(current, { minIntervalMs = 0 } = {}) {
       newCommentsCount = diff;
       updatePageHeader();
     }
+    if (diff > 0) maybeAutoRefreshNewest(current, live);
   } catch {
     // Ignore transient errors while checking reported comment count.
   } finally {
@@ -1227,7 +1333,9 @@ function resetView(info) {
   semanticLastDone = 0;
   semanticLastTotal = 0;
   semanticQueuedIds.clear();
+  setViewMenuOpen(false);
   autoScrollPausedUntil = 0;
+  stopAutoScrollActivity();
   byId('embed-progress').hidden = true;
   if (searchWorker) searchWorker.postMessage({ type: 'semantic-reset-memory' });
   setMode('search');
@@ -1288,11 +1396,7 @@ function formatCollectedTime(entry) {
 
 function updatePageHeader() {
   byId('source-title').textContent = state?.title || 'Open a YouTube video or post';
-  const isVideo = !!state?.key.startsWith('video:');
   byId('video-tools').hidden = !state;
-  const modeGroup = document.querySelector('#video-tools .mode-toggle-group');
-  if (modeGroup) modeGroup.hidden = !isVideo;
-  byId('follow').hidden = !isVideo;
   byId('ai-mode').disabled = !state;
   if (state) document.documentElement.dataset.theme = state.dark ? 'dark' : 'light';
   const progress = state?.progress || {};
@@ -1384,7 +1488,7 @@ function applyStreamBatch(current, batch) {
   if (added.length) feedSemanticStreamBatch(added);
 }
 
-function adoptEntry(entry, { checkNow = false } = {}) {
+function adoptEntry(entry, { checkNow = false, preserveScroll = false } = {}) {
   if (!state || !entry) return;
   const previous = state.entry;
   const wasStreaming = !!previous?.streaming;
@@ -1393,7 +1497,7 @@ function adoptEntry(entry, { checkNow = false } = {}) {
   state.entry = entry;
   newCommentsCount = 0;
   if (wasStreaming || entry.snapshot?.exportedAt !== previous?.snapshot?.exportedAt || entry.markdown !== previous?.markdown || !previous) {
-    viewer.load(entry, { streaming: false });
+    viewer.load(entry, { streaming: false, preserveScroll });
     updateSearchUi();
     if (searchMode === 'semantic' && settings.semanticSearchEnabled && !searchIsRegex) {
       ensureSemanticIndexed();
@@ -1906,6 +2010,7 @@ function accept(message) {
     return;
   }
   if (message.event === 'page') {
+    if (typeof message.visible === 'boolean') pageTabVisible = message.visible;
     if (!YTCT.isMediaSource(message.key) || !message.pageId) {
       if (state) resetView(null);
       return;
@@ -1924,6 +2029,14 @@ function accept(message) {
         else if (state.progress?.status === 'scheduled') viewer.showEmpty(state.progress.reason || 'Collection will begin soon…');
         else if (state.progress?.running) viewer.showEmpty('Collecting comments…');
       }
+    }
+    syncAutoScrollLoop();
+    return;
+  }
+  if (message.event === 'visibility') {
+    if (typeof message.visible === 'boolean') {
+      pageTabVisible = message.visible;
+      syncAutoScrollLoop();
     }
     return;
   }
@@ -2859,16 +2972,18 @@ async function ask(question) {
   }
 }
 
-async function collect(fresh = false) {
+async function collect(fresh = false, { autoRefresh = false } = {}) {
   const current = state;
   if (!current) return;
   try {
-    if (current.progress?.running) return await tab('stop');
+    if (current.progress?.running) return autoRefresh ? undefined : await tab('stop');
     const snap = current.entry?.snapshot;
     const isStreaming = !!current.entry?.streaming;
     const partial = snap?.collection?.status === 'partial';
     const limitReached = !!snap?.collection?.limitReached;
     const canIncremental = !fresh && !isStreaming && !!snap?.comments?.length && !partial && !limitReached;
+    if (autoRefresh && !canIncremental) return;
+    current.lastCollectWasAuto = !!autoRefresh;
     if (canIncremental) {
       const knownIds = [];
       const knownAllIds = [];
@@ -2895,11 +3010,18 @@ async function collect(fresh = false) {
     }
     const startFresh = fresh || (!!current.entry && (!partial || limitReached));
     await tab('collect', { fresh: startFresh });
-  } catch (error) { if (current === state) notice(error.message); }
+  } catch (error) {
+    if (current === state) {
+      current.lastCollectWasAuto = false;
+      if (!autoRefresh) notice(error.message);
+    }
+  }
 }
 
 async function mergeDeltaEntry(current, delta) {
   if (state !== current || !current.entry?.snapshot || !delta) return;
+  const wasAutoRefresh = !!current.lastCollectWasAuto;
+  current.lastCollectWasAuto = false;
   const base = current.entry.snapshot;
   const updatedCounts = delta.updatedReplyCounts || {};
   const existing = new Set((base.comments || []).map((comment) => comment.id));
@@ -2913,7 +3035,12 @@ async function mergeDeltaEntry(current, delta) {
     ...base,
     metadata: delta.metadata?.title ? { ...base.metadata, ...delta.metadata } : base.metadata,
     exportedAt: delta.exportedAt || new Date().toISOString(),
-    reportedCount: Math.max(Number(delta.reportedCount) || 0, Number(base.reportedCount) || 0, comments.length),
+    reportedCount: Math.max(
+      Number(delta.reportedCount) || 0,
+      Number(base.reportedCount) || 0,
+      Number(current.lastAutoRefreshLiveCount) || 0,
+      comments.length,
+    ),
     collection: {
       ...base.collection,
       status: delta.collection?.status === 'complete' && base.collection?.status === 'complete' ? 'complete' : 'partial',
@@ -2924,7 +3051,8 @@ async function mergeDeltaEntry(current, delta) {
   const mergedRaw = { ...current.entry, snapshot: mergedSnapshot };
   newCommentsCount = 0;
   if (additions.length > 0) {
-    await receiveEntry(current, mergedRaw);
+    const preserveScroll = wasAutoRefresh && viewer.list.scrollTop > 24;
+    await receiveEntry(current, mergedRaw, { preserveScroll });
     if (state === current) {
       showToast(additions.length === 1 ? 'Added 1 new comment.' : 'Added ' + additions.length.toLocaleString() + ' new comments.');
     }
@@ -2935,14 +3063,14 @@ async function mergeDeltaEntry(current, delta) {
     updatePageHeader();
     startCountPolling(current, false);
     worker('write-cache', { key: current.key, pageId: current.pageId, entry: normalized }).catch(() => { });
-    showToast('No new comments found.');
+    if (!wasAutoRefresh) showToast('No new comments found.');
   }
 }
 
-async function receiveEntry(current, raw) {
+async function receiveEntry(current, raw, { preserveScroll = false } = {}) {
   const entry = normalizeEntry(current.key, raw);
   if (state !== current) return;
-  adoptEntry(entry);
+  adoptEntry(entry, { preserveScroll });
   const { reason } = await worker('write-cache', { key: current.key, pageId: current.pageId, entry });
   if (reason && state === current) notice(reason);
 }
@@ -2985,6 +3113,8 @@ async function showSettings() {
     config.elements.namedItem('stackWindow').disabled = !settings.stackComments;
     const wpmInput = config.elements.namedItem('autoScrollWpm');
     if (wpmInput) wpmInput.disabled = !settings.autoScrollEnabled;
+    const durInput = config.elements.namedItem('autoScrollDurationMs');
+    if (durInput) durInput.disabled = !settings.autoScrollEnabled;
     byId('settings-error').hidden = true;
     await loadLlmConfig();
     await loadLlmSpend();
@@ -2997,7 +3127,9 @@ async function showSettings() {
     renderLlmSettings();
     setSettingsTab(settingsTab);
     byId('open-settings').setAttribute('aria-expanded', 'true');
+    setViewMenuOpen(false);
     dialog.showModal();
+    syncAutoScrollLoop();
   } catch (error) { notice(error.message); }
 }
 
@@ -3028,8 +3160,10 @@ async function saveSettings(event) {
     } else if (!previous.semanticSearchEnabled && settings.semanticSearchEnabled && settings.defaultSearchMode === 'semantic' && !query.value.trim()) {
       searchMode = 'semantic';
     }
-    if (!previous.autoScrollEnabled && settings.autoScrollEnabled) {
-      autoScrollUserPaused = false;
+    if ((!previous.autoScrollEnabled && settings.autoScrollEnabled)
+      || previous.autoScrollWpm !== settings.autoScrollWpm
+      || previous.autoScrollDurationMs !== settings.autoScrollDurationMs) {
+      if (!previous.autoScrollEnabled && settings.autoScrollEnabled) autoScrollUserPaused = false;
       autoScrollPausedUntil = 0;
     }
     updateFeedToolsUi();
@@ -4234,20 +4368,82 @@ for (const btn of byId('sort-group').querySelectorAll('button[data-sort]')) {
     applySearchNow();
   });
 }
-for (const btn of byId('feed-sort-group')?.querySelectorAll('button[data-feed-sort]') || []) {
-  btn.addEventListener('click', () => {
-    viewer.setFeedSort(btn.dataset.feedSort);
+const viewMenuWrap = byId('view-menu-wrap');
+const viewMenuBtn = byId('view-menu-btn');
+const viewMenuEl = byId('view-menu');
+viewMenuBtn?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setViewMenuOpen(!viewMenuOpen);
+  if (viewMenuOpen) {
+    const activeItem = viewMenuEl?.querySelector('[aria-checked="true"]:not([hidden])')
+      || viewMenuEl?.querySelector('.view-menu-item:not([hidden])');
+    activeItem?.focus();
+  }
+});
+viewMenuBtn?.addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    setViewMenuOpen(true);
+    const activeItem = viewMenuEl?.querySelector('[aria-checked="true"]:not([hidden])')
+      || viewMenuEl?.querySelector('.view-menu-item:not([hidden])');
+    activeItem?.focus();
+  }
+});
+viewMenuEl?.addEventListener('keydown', (event) => {
+  const visibleItems = [...viewMenuEl.querySelectorAll('.view-menu-item:not([hidden])')];
+  if (!visibleItems.length) return;
+  const idx = visibleItems.indexOf(document.activeElement);
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    setViewMenuOpen(false);
+    viewMenuBtn?.focus();
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    visibleItems[(idx + 1 + visibleItems.length) % visibleItems.length]?.focus();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    visibleItems[(idx - 1 + visibleItems.length) % visibleItems.length]?.focus();
+  } else if (event.key === 'Home') {
+    event.preventDefault();
+    visibleItems[0]?.focus();
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    visibleItems[visibleItems.length - 1]?.focus();
+  }
+});
+for (const item of viewMenuEl?.querySelectorAll('[data-view-mode]') || []) {
+  item.addEventListener('click', () => {
+    setViewMenuOpen(false);
+    viewer.setViewMode(item.dataset.viewMode);
     updateFeedToolsUi();
+    viewMenuBtn?.focus();
+    if (item.dataset.viewMode === 'newest' && state?.entry && !state.entry.streaming) {
+      if (newCommentsCount > 0) maybeAutoRefreshNewest(state);
+      else checkNewComments(state, { minIntervalMs: 15000 });
+    }
   });
 }
-byId('auto-scroll-btn')?.addEventListener('click', () => {
+document.addEventListener('click', (event) => {
+  if (viewMenuOpen && !viewMenuWrap?.contains(event.target)) {
+    setViewMenuOpen(false);
+  }
+});
+byId('follow')?.addEventListener('click', () => {
+  if (byId('timestamp-only').checked) return;
+  if (!settings.autoScrollEnabled) return;
   autoScrollUserPaused = !autoScrollUserPaused;
-  if (!autoScrollUserPaused) autoScrollPausedUntil = 0;
-  updateFeedToolsUi();
+  if (!autoScrollUserPaused) {
+    autoScrollPausedUntil = 0;
+    updateFeedToolsUi();
+    syncAutoScrollLoop(250);
+  } else {
+    stopAutoScrollActivity();
+    updateFeedToolsUi();
+  }
 });
 for (const evt of ['wheel', 'pointerdown', 'touchstart', 'click']) {
   document.addEventListener(evt, (event) => {
-    if (event.target?.closest?.('#auto-scroll-btn')) return;
+    if (!byId('timestamp-only').checked && event.target?.closest?.('#follow')) return;
     pauseAutoScrollForInteraction(5000);
   }, { passive: true, capture: true });
 }
@@ -4257,11 +4453,15 @@ document.addEventListener('keydown', (event) => {
   }
 }, { capture: true });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state?.entry && !state.entry.streaming) {
-    checkNewComments(state, { minIntervalMs: 15000 });
+  if (document.visibilityState === 'visible') {
+    if (state?.entry && !state.entry.streaming) checkNewComments(state, { minIntervalMs: 15000 });
+    syncAutoScrollLoop();
+  } else {
+    stopAutoScrollActivity();
   }
 });
 window.addEventListener('focus', () => {
+  refreshTabForegroundState();
   if (state?.entry && !state.entry.streaming) {
     checkNewComments(state, { minIntervalMs: 15000 });
   }
@@ -4270,11 +4470,13 @@ filterToggleBtn.addEventListener('click', () => {
   filterDrawerOpen = !filterDrawerOpen;
   if (!filterDrawerOpen) byId('preset-save-row').hidden = true;
   updateSearchUi();
+  syncAutoScrollLoop();
 });
 byId('close-filters').addEventListener('click', () => {
   filterDrawerOpen = false;
   byId('preset-save-row').hidden = true;
   updateSearchUi();
+  syncAutoScrollLoop();
 });
 byId('clear-filters').addEventListener('click', () => {
   searchFilters = defaultFilters();
@@ -4396,6 +4598,7 @@ dialog.addEventListener('close', () => {
   // Never leave a revealed key in the DOM after the dialog closes.
   clearLlmKeyReveal();
   byId('llm-key').value = '';
+  syncAutoScrollLoop();
 });
 config.elements.namedItem('fontScale').addEventListener('input', (event) => {
   byId('font-scale-value').textContent = event.target.value + '%';
@@ -4405,8 +4608,11 @@ config.elements.namedItem('fontScale').addEventListener('input', (event) => {
 });
 config.elements.namedItem('stackComments').addEventListener('change', (event) => { config.elements.namedItem('stackWindow').disabled = !event.target.checked; });
 config.elements.namedItem('autoScrollEnabled')?.addEventListener('change', (event) => {
+  const disabled = !event.target.checked;
   const wpmInput = config.elements.namedItem('autoScrollWpm');
-  if (wpmInput) wpmInput.disabled = !event.target.checked;
+  if (wpmInput) wpmInput.disabled = disabled;
+  const durInput = config.elements.namedItem('autoScrollDurationMs');
+  if (durInput) durInput.disabled = disabled;
 });
 config.addEventListener('submit', (event) => {
   if (settingsTab === 'llm') {
@@ -4697,10 +4903,24 @@ chrome.tabs.onUpdated.addListener((id, change, tabInfo) => {
   connect();
 });
 chrome.tabs.onRemoved.addListener((id) => { if (id === tabId) window.close(); });
+chrome.tabs.onActivated?.addListener((activeInfo) => {
+  if (tabWindowId !== null && activeInfo.windowId !== tabWindowId) return;
+  tabIsActive = activeInfo.tabId === tabId;
+  syncAutoScrollLoop();
+});
+chrome.tabs.onAttached?.addListener((attachedTabId, attachInfo) => {
+  if (attachedTabId !== tabId) return;
+  tabWindowId = attachInfo.newWindowId;
+  refreshTabForegroundState();
+});
+chrome.windows?.onFocusChanged?.addListener((windowId) => {
+  if (tabWindowId === null) return;
+  tabWindowFocused = windowId === tabWindowId;
+  syncAutoScrollLoop();
+});
 window.addEventListener('pagehide', () => {
   closing = true;
-  if (autoScrollFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(autoScrollFrame);
-  autoScrollFrame = 0;
+  stopAutoScrollActivity();
   clearTimeout(toastTimer);
   toastTimer = null;
   stopCountPolling();
@@ -4718,6 +4938,7 @@ resetView(null);
 if (tabId > 0) {
   connect();
   connectModel();
+  refreshTabForegroundState();
   worker('settings').then((value) => {
     settings = value.settings;
     if (!query.value.trim()) searchMode = resolveDefaultSearchMode(settings);
