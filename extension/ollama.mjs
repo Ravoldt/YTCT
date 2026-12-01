@@ -109,13 +109,19 @@ export async function readChatStream(response, update, signal) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
   let content = '';
+  let thinkingText = '';
   let thinking = false;
   let metrics = null;
   function consume(line) {
     if (!line.trim()) return;
     const data = JSON.parse(line);
     if (data.error) throw new Error(data.error);
-    if (data.message?.thinking) thinking = true;
+    if (typeof data.message?.thinking === 'string' && data.message.thinking) {
+      thinking = true;
+      if (thinkingText.length < 524288) thinkingText += data.message.thinking;
+    } else if (data.message?.thinking) {
+      thinking = true;
+    }
     if (typeof data.message?.content === 'string') {
       content += data.message.content;
       if (content.length > 1048576) throw new Error('The local model answer exceeded the display limit.');
@@ -131,18 +137,21 @@ export async function readChatStream(response, update, signal) {
       buffer = lines.pop();
       if (buffer.length > 512 * 1024) throw new Error('Ollama returned an oversized stream event.');
       const before = content.length;
+      const beforeThink = thinkingText.length;
       const wasThinking = thinking;
       for (const line of lines) {
         consume(line);
         if (metrics) break;
       }
       if (done && !metrics) consume(buffer);
-      if (content.length !== before || thinking !== wasThinking) update({ content, thinking });
+      if (content.length !== before || thinkingText.length !== beforeThink || thinking !== wasThinking) {
+        update({ content, thinking, thinkingText });
+      }
       if (done) break;
     }
     signal.throwIfAborted();
     if (!metrics) throw new Error('The Ollama stream ended early. Try the question again.');
-    return { content, thinking, metrics };
+    return { content, thinking, thinkingText, metrics };
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -159,7 +168,11 @@ export async function askOllama(session, history, question, settings, onChange, 
       : thinking === 'on' ? true : thinking;
   let triedThinkFallback = false;
   let retryWithoutThinking = false;
-  const idleSec = Number.isFinite(Number(idleUnloadSeconds)) ? Math.max(0, Math.min(3600, Math.floor(Number(idleUnloadSeconds)))) : 120;
+  const rawIdle = Number(idleUnloadSeconds);
+  const idleSec = Number.isFinite(rawIdle)
+    ? (rawIdle < 0 ? -1 : Math.min(86400, Math.floor(rawIdle)))
+    : 120;
+  const keepAliveOpt = idleSec === -1 ? { keep_alive: 0 } : (idleSec > 0 ? { keep_alive: idleSec } : {});
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15 * 60000)]);
   for (;;) {
     const context = YTCT.buildAiContext(session, history, question, settings, budgetScale);
@@ -173,7 +186,7 @@ export async function askOllama(session, history, question, settings, onChange, 
         model,
         messages: context.messages,
         stream: true,
-        ...(idleSec > 0 ? { keep_alive: idleSec } : {}),
+        ...keepAliveOpt,
         truncate: false,
         shift: false,
         ...(retryWithoutThinking ? { think: false } : think !== undefined ? { think } : {}),

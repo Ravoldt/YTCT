@@ -231,6 +231,17 @@ export const MAX_CONTEXT_LIMIT = 2097152;
 export const MIN_CONTEXT_LIMIT = 1024;
 export const DEFAULT_LOCAL_CONTEXT = 32768;
 export const DEFAULT_LOCAL_IDLE_SECONDS = 120;
+export const IMMEDIATE_LOCAL_UNLOAD = -1;
+export const MAX_LOCAL_IDLE_SECONDS = 86400;
+
+export function normalizeIdleUnloadSeconds(raw, isLocal = true) {
+  if (!isLocal) return 0;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_LOCAL_IDLE_SECONDS;
+  const parsed = Math.floor(Number(raw));
+  if (!Number.isFinite(parsed)) return DEFAULT_LOCAL_IDLE_SECONDS;
+  if (parsed < 0) return IMMEDIATE_LOCAL_UNLOAD;
+  return Math.min(MAX_LOCAL_IDLE_SECONDS, parsed);
+}
 
 const text = (value, limit) => String(value ?? '').trim().slice(0, limit);
 const number = (value, fallback = 0) => {
@@ -490,11 +501,7 @@ export function normalizeProfile(raw, index = 0) {
   const pricingMode = raw?.pricingMode === 'custom' ? 'custom'
     : raw?.pricingMode === 'auto' ? 'auto'
       : (pricing.input > 0 || pricing.output > 0 || pricing.cacheRead > 0 || pricing.webSearch > 0) ? 'custom' : 'auto';
-  const rawIdle = raw?.idleUnloadSeconds;
-  const idleUnloadSeconds = !spec.local ? 0
-    : (rawIdle === undefined || rawIdle === null || rawIdle === '')
-      ? DEFAULT_LOCAL_IDLE_SECONDS
-      : Math.min(3600, Math.max(0, Math.floor(Number(rawIdle) || 0)));
+  const idleUnloadSeconds = normalizeIdleUnloadSeconds(raw?.idleUnloadSeconds, spec.local);
   const rawLabel = text(raw?.label, 60);
   const label = (!rawLabel || (model && rawLabel === spec.label)) ? (model || spec.label) : rawLabel;
   return {

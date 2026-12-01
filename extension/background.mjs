@@ -301,6 +301,7 @@ function sanitizeAskTurn(raw, index = 0) {
     timestamp: Math.floor(Number(raw.timestamp) || Date.now()),
     question,
     answer,
+    ...(typeof raw.thinkingText === 'string' && raw.thinkingText ? { thinkingText: raw.thinkingText.slice(0, 50000) } : {}),
     provider: String(raw.provider || '').slice(0, 40),
     model: String(raw.model || '').slice(0, 160),
     profileId: String(raw.profileId || '').slice(0, 80),
@@ -561,14 +562,22 @@ async function reconcileModel({ acquire, markIdle, release, tabId, checkIdle = f
     }
   }
   if (markIdle && state.leases[markIdle]) {
-    state.leases[markIdle].busy = false;
-    state.leases[markIdle].lastActivityAt = Date.now();
+    if (Math.floor(Number(state.leases[markIdle].idleUnloadSeconds) || 0) === -1) {
+      activeChats.get(markIdle)?.();
+      delete state.leases[markIdle];
+    } else {
+      state.leases[markIdle].busy = false;
+      state.leases[markIdle].lastActivityAt = Date.now();
+    }
   }
   let result;
   if (acquire) {
     if (!live.has(acquire.document)) throw new Error('The side panel has closed.');
     const provider = acquire.provider || 'ollama';
-    const idleUnloadSeconds = Math.max(0, Math.min(3600, Math.floor(Number(acquire.idleUnloadSeconds) || 0)));
+    const rawIdle = Math.floor(Number(acquire.idleUnloadSeconds));
+    const idleUnloadSeconds = Number.isFinite(rawIdle)
+      ? (rawIdle < 0 ? -1 : Math.min(86400, rawIdle))
+      : 0;
     if (provider === 'ollama') {
       if (!await hasOllamaAccess()) {
         const error = new Error('Host access is missing for http://127.0.0.1:11434. Open “Grant network access” in Settings → LLM, then try again.');
@@ -667,7 +676,14 @@ async function handle(message, sender) {
         const tab = await chrome.tabs.get(tabId);
         const key = sourceKey(tab.url || sender.url);
         if (!key || tab.incognito || message.key !== key) throw new Error('The page changed.');
-        await chrome.sidePanel.setOptions({ tabId, path: panelPath(tabId), enabled: isMediaSource(key) });
+        const allowed = isMediaSource(key);
+        const targetPath = panelPath(tabId);
+        const current = typeof chrome.sidePanel.getOptions === 'function'
+          ? await chrome.sidePanel.getOptions({ tabId }).catch(() => null)
+          : null;
+        if (!current || current.enabled !== allowed || (allowed && current.path !== targetPath)) {
+          await chrome.sidePanel.setOptions({ tabId, ...(allowed ? { path: targetPath } : {}), enabled: allowed });
+        }
         return await setVisit(tabId, key, message.pageId);
       });
     }
@@ -825,7 +841,7 @@ function sanitizeOllamaPayload(payload, leasedModel) {
     shift: false,
   };
   if (typeof payload.keep_alive === 'number' && Number.isFinite(payload.keep_alive) && payload.keep_alive >= 0) {
-    result.keep_alive = Math.min(3600, Math.floor(payload.keep_alive));
+    result.keep_alive = Math.min(86400, Math.floor(payload.keep_alive));
   } else if (payload.keep_alive !== undefined) {
     result.keep_alive = '5m';
   }
@@ -923,9 +939,9 @@ async function syncTabSidePanel(tabId, tab = null) {
     } else {
       if (current?.enabled !== false) {
         await chrome.sidePanel.setOptions({ tabId, enabled: false });
-      }
-      if (typeof chrome.sidePanel.close === 'function') {
-        await chrome.sidePanel.close({ tabId }).catch(() => {});
+        if (typeof chrome.sidePanel.close === 'function') {
+          await chrome.sidePanel.close({ tabId }).catch(() => {});
+        }
       }
     }
   } catch {}

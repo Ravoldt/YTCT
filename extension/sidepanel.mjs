@@ -9,10 +9,11 @@ import {
 // Provider presets and model discovery adapted from Cline (Apache-2.0).
 // See licenses/LICENSE-CLINE.txt and THIRD_PARTY_NOTICES.md for attribution and changes.
 import {
-  DEFAULT_LOCAL_IDLE_SECONDS, PROVIDER_GROUPS, PROVIDERS, activeProfile, assistantLabel,
-  defaultLlmConfig, defaultProfile, canonicalEndpoint, contextSteps, effectiveContextWindow,
-  endpointUrl, formatContextLabel, isCloudManagedProvider, isLoopback, maskKey, modelApprovalKey,
-  originPattern, profileDestination, providerOrigin, providerSpec, resolveModelCapabilities,
+  DEFAULT_LOCAL_IDLE_SECONDS, IMMEDIATE_LOCAL_UNLOAD, MAX_LOCAL_IDLE_SECONDS, PROVIDER_GROUPS, PROVIDERS,
+  activeProfile, assistantLabel, defaultLlmConfig, defaultProfile, canonicalEndpoint, contextSteps,
+  effectiveContextWindow, endpointUrl, formatContextLabel, isCloudManagedProvider, isLoopback, maskKey,
+  modelApprovalKey, normalizeIdleUnloadSeconds, originPattern, profileDestination, providerOrigin,
+  providerSpec, resolveModelCapabilities,
 } from './llm-config.mjs';
 import {
   PRICING_TTL_MS, formatMoney, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
@@ -118,6 +119,7 @@ let countPollTimer = null;
 let countCheckInFlight = false;
 let lastCountCheckAt = 0;
 let toastTimer = null;
+let toastExitTimer = null;
 let semanticQueuedIds = new Set();
 let viewMenuOpen = false;
 let autoScrollUserPaused = false;
@@ -141,6 +143,9 @@ let activeConversationTurns = [];
 const approvedModels = new Set();
 let closing = false;
 let reconnect;
+let modelReconnect;
+let connectingTab = false;
+let connectAttempts = 0;
 
 const activeLlm = () => activeProfile(llm);
 
@@ -201,7 +206,10 @@ function showToast(text, durationMs = 3500) {
   const el = byId('toast');
   if (!el) return;
   clearTimeout(toastTimer);
+  clearTimeout(toastExitTimer);
   toastTimer = null;
+  toastExitTimer = null;
+  el.classList.remove('toast-exit');
   if (!text) {
     el.hidden = true;
     el.textContent = '';
@@ -214,8 +222,13 @@ function showToast(text, durationMs = 3500) {
   el.style.animation = '';
   toastTimer = setTimeout(() => {
     toastTimer = null;
-    el.hidden = true;
-    el.textContent = '';
+    el.classList.add('toast-exit');
+    toastExitTimer = setTimeout(() => {
+      toastExitTimer = null;
+      el.classList.remove('toast-exit');
+      el.hidden = true;
+      el.textContent = '';
+    }, 290);
   }, durationMs);
 }
 
@@ -1527,11 +1540,39 @@ function linksForEntry() {
 
 function linksForTurn(turn) {
   const base = linksForEntry();
-  const comments = new Map(base.comments);
-  for (const [ref, id] of turn?.comments || []) comments.set(ref, id);
+  // Use the turn's captured [C#] -> YouTube commentId map when present so re-collections
+  // never remap an older turn's [C2] onto a different comment.
+  const comments = Array.isArray(turn?.comments)
+    ? new Map(turn.comments)
+    : new Map(base.comments);
   const authors = new Map(base.authors);
   for (const [author, href] of turn?.authors || []) authors.set(author, href);
   return { key: state?.key || '', duration: turn?.duration || base.duration, comments, authors };
+}
+
+function createThinkingBlock(text, { streaming = false, open = false } = {}) {
+  const details = document.createElement('details');
+  details.className = 'thinking-block' + (streaming ? ' streaming' : '');
+  details.open = !!open;
+  const summary = document.createElement('summary');
+  summary.textContent = streaming ? 'Thinking…' : 'Thought process';
+  const body = document.createElement('div');
+  body.className = 'thinking-content';
+  body.textContent = text || '';
+  details.append(summary, body);
+  return { details, summary, body };
+}
+
+function renderSavedAssistantBubble(node, turn, turnLinks, linkActions = actions) {
+  node.replaceChildren();
+  if (turn?.thinkingText) {
+    const { details } = createThinkingBlock(turn.thinkingText, { streaming: false, open: false });
+    node.append(details);
+  }
+  const body = document.createElement('div');
+  body.className = 'answer-body';
+  renderAnswer(body, turn.answer ?? turn.content ?? '', turnLinks, linkActions);
+  node.append(body);
 }
 
 function appendBubbleMeta(node, meta = null) {
@@ -1573,7 +1614,6 @@ function renderAskHistoryButton() {
   if (!askHistoryBtn) return;
   const currentKey = state?.key || '';
   const forCurrent = currentKey ? askHistory.filter((c) => c.key === currentKey).length : 0;
-  askHistoryBtn.classList.toggle('has-history', forCurrent > 0);
   askHistoryBtn.setAttribute('aria-expanded', String(askHistoryOpen));
   const kind = currentKey.startsWith('post:') ? 'post' : 'video';
   askHistoryBtn.title = forCurrent > 0
@@ -1646,6 +1686,7 @@ function loadPastConversation(conv) {
       history.push({
         role: 'assistant',
         content: turn.answer,
+        ...(turn.thinkingText ? { thinkingText: turn.thinkingText } : {}),
         duration: turnLinks.duration,
         comments: turn.comments || [],
         authors: turn.authors || [],
@@ -1654,7 +1695,7 @@ function loadPastConversation(conv) {
         telemetry: turn.telemetry || null,
       });
       const node = bubble('assistant');
-      renderAnswer(node, turn.answer, turnLinks, actions);
+      renderSavedAssistantBubble(node, turn, turnLinks, actions);
       appendBubbleMeta(node, turn);
       allCitedIds.push(...extractCitedCommentIds(turn.answer, turnLinks));
     }
@@ -1856,10 +1897,21 @@ function renderAskHistoryPanel() {
       if (turn.answer) {
         const ta = document.createElement('div');
         ta.className = 'history-turn-a';
-        const turnLinks = conv.key === currentKey
+        const samePage = conv.key === currentKey;
+        const turnLinks = samePage
           ? linksForTurn(turn)
           : { key: conv.key, duration: turn.duration || 0, comments: new Map(), authors: new Map() };
-        renderAnswer(ta, turn.answer, turnLinks, actions);
+        const turnActions = samePage ? actions : {
+          jump: () => {},
+          async seek(seconds) {
+            if (!(tabId > 0) || !conv.key.startsWith('video:')) return false;
+            const dest = YTCT.sourceLink(conv.key);
+            dest.searchParams.set('t', seconds + 's');
+            await chrome.tabs.update(tabId, { url: dest.href });
+            return true;
+          },
+        };
+        renderSavedAssistantBubble(ta, turn, turnLinks, turnActions);
         turnEl.append(ta);
       }
       const turnItems = Array.isArray(turn.telemetry?.items) ? turn.telemetry.items : [];
@@ -1974,7 +2026,7 @@ async function preparePage(current) {
         if (turn.role === 'assistant') {
           const turnLinks = linksForTurn(turn);
           const node = bubble('assistant');
-          renderAnswer(node, turn.content, turnLinks, actions);
+          renderSavedAssistantBubble(node, turn, turnLinks, actions);
           appendBubbleMeta(node, turn);
           cited.push(...extractCitedCommentIds(turn.content, turnLinks));
         } else {
@@ -2061,32 +2113,61 @@ function accept(message) {
   }
 }
 
-function connect() {
-  if (closing || port || !tabId) return;
+async function connect() {
+  if (closing || port || connectingTab || !tabId) return;
   clearTimeout(reconnect);
-  const connected = chrome.tabs.connect(tabId, { name: 'ytct-tab' });
-  port = connected;
-  connected.onMessage.addListener(accept);
-  connected.onDisconnect.addListener(() => {
-    // Reading lastError also suppresses Chrome's warning when a tab is reloading.
-    void chrome.runtime.lastError;
-    if (port !== connected) return;
-    port = null;
-    if (!closing) {
-      resetView(null);
-      reconnect = setTimeout(connect, 750);
+  reconnect = null;
+  connectingTab = true;
+  try {
+    let tabInfo;
+    try {
+      tabInfo = await chrome.tabs.get(tabId);
+    } catch {
+      if (!closing) window.close();
+      return;
     }
-  });
+    if (closing || port) return;
+    if (tabInfo.url && !YTCT.isMediaSource(YTCT.sourceKey(tabInfo.url))) {
+      window.close();
+      return;
+    }
+    if (tabInfo.discarded) return;
+    const connected = chrome.tabs.connect(tabId, { name: 'ytct-tab' });
+    port = connected;
+    connected.onMessage.addListener((message) => {
+      connectAttempts = 0;
+      accept(message);
+    });
+    connected.onDisconnect.addListener(() => {
+      // Read both runtime.lastError and port.error to avoid unchecked connection warnings during reloads/navigations.
+      void chrome.runtime.lastError?.message;
+      void connected.error?.message;
+      if (port !== connected) return;
+      port = null;
+      if (!closing) {
+        resetView(null);
+        connectAttempts++;
+        const delay = Math.min(4000, 750 * Math.min(connectAttempts, 5));
+        reconnect = setTimeout(connect, delay);
+      }
+    });
+  } finally {
+    connectingTab = false;
+  }
 }
 
 function connectModel() {
   if (closing || modelPort || !tabId) return;
+  clearTimeout(modelReconnect);
+  modelReconnect = null;
   const connection = chrome.runtime.connect({ name: 'ytct-model' });
   modelPort = connection;
   connection.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError;
+    void chrome.runtime.lastError?.message;
+    void connection.error?.message;
+    if (modelPort !== connection) return;
     modelPort = null;
-    if (!closing) setTimeout(connectModel, 500);
+    if (!closing) modelReconnect = setTimeout(connectModel, 750);
   });
 }
 
@@ -2266,13 +2347,9 @@ async function testActiveModelTelemetry() {
   } finally {
     telemetryTesting = false;
     if (loadsLocalChat) {
-      if (mode !== 'ai') {
-        const destination = profileDestination(profile);
-        worker('model-acquire', { profileId: profile.id, destination })
-          .then(() => worker('model-release'))
-          .catch(() => {});
-        leaseRequested = false;
-        leasedDestination = '';
+      const immediateUnload = Number(profile.idleUnloadSeconds) === IMMEDIATE_LOCAL_UNLOAD;
+      if (mode !== 'ai' || immediateUnload) {
+        await release();
       } else if (leaseRequested) {
         worker('model-idle').catch(() => {});
       }
@@ -2823,45 +2900,78 @@ async function ask(question) {
     signal.throwIfAborted();
     asked = bubble('user', question);
     answerNode = bubble('assistant');
+    answerNode.hidden = true;
+    const answerBody = document.createElement('div');
+    answerBody.className = 'answer-body';
+    answerNode.append(answerBody);
+    let thinkingUi = null;
+    let userToggledThinking = false;
+    let collapsedThinkingOnce = false;
     let latest = '';
+    let latestThinking = '';
     let links;
     function display() {
       timer = undefined;
-      if (!isCurrent() || !links || !latest) return;
+      if (!isCurrent()) return;
+      if (!latestThinking && !latest) return;
+      answerNode.hidden = false;
       const atBottom = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 35;
-      renderAnswer(answerNode, latest, links, actions);
+      if (latestThinking) {
+        if (!thinkingUi) {
+          thinkingUi = createThinkingBlock(latestThinking, { streaming: !latest, open: !latest });
+          thinkingUi.details.addEventListener('toggle', () => {
+            if (thinkingUi.details.dataset.autoToggle === '1') return;
+            userToggledThinking = true;
+          });
+          answerNode.prepend(thinkingUi.details);
+        }
+        const stillThinking = !latest;
+        thinkingUi.details.classList.toggle('streaming', stillThinking);
+        thinkingUi.summary.textContent = stillThinking ? 'Thinking…' : 'Thought process';
+        thinkingUi.body.textContent = latestThinking;
+        if (stillThinking && thinkingUi.details.open) {
+          thinkingUi.body.scrollTop = thinkingUi.body.scrollHeight;
+        } else if (!stillThinking && !collapsedThinkingOnce && !userToggledThinking) {
+          collapsedThinkingOnce = true;
+          thinkingUi.details.dataset.autoToggle = '1';
+          thinkingUi.details.open = false;
+          delete thinkingUi.details.dataset.autoToggle;
+        }
+      }
+      if (links && latest) {
+        renderAnswer(answerBody, latest, links, actions);
+      }
       if (atBottom) chat.scrollTop = chat.scrollHeight;
     }
+    if (isLocalProvider) status('Processing prompt…');
     const thinking = profile.thinkingCapabilities?.supported === false ? 'default' : profile.thinking;
+    const handleStreamUpdate = (update) => {
+      if (!isCurrent()) return;
+      if (update.status) status(update.status);
+      if (typeof update.thinkingText === 'string' && update.thinkingText) {
+        latestThinking = update.thinkingText;
+      }
+      if (update.links) links = update.links;
+      if (update.content) {
+        latest = update.content;
+        status('Writing answer…');
+      } else if (update.thinking || latestThinking) {
+        status('Thinking…');
+      } else {
+        return;
+      }
+      if (timer === undefined) timer = setTimeout(display, 75);
+    };
     const response = profile.provider === 'ollama'
-      ? await askOllama(session, history, question, options, (update) => {
-        if (!isCurrent()) return;
-        if (update.status) status(update.status);
-        if (!update.content) {
-          if (update.thinking) status('Thinking…');
-          return;
-        }
-        latest = update.content;
-        links = update.links;
-        status('Writing answer…');
-        if (timer === undefined) timer = setTimeout(display, 75);
-      }, signal, { model: profile.model, thinking, idleUnloadSeconds: profile.idleUnloadSeconds })
-      : await askRemote(session, history, question, options, profile, (update) => {
-        if (!isCurrent()) return;
-        if (update.status) status(update.status);
-        if (!update.content) {
-          if (update.thinking) status('Thinking…');
-          return;
-        }
-        latest = update.content;
-        links = update.links;
-        status('Writing answer…');
-        if (timer === undefined) timer = setTimeout(display, 75);
-      }, signal);
+      ? await askOllama(session, history, question, options, handleStreamUpdate, signal, {
+        model: profile.model, thinking, idleUnloadSeconds: profile.idleUnloadSeconds,
+      })
+      : await askRemote(session, history, question, options, profile, handleStreamUpdate, signal);
     if (!isCurrent()) return;
     clearTimeout(timer);
     links = response.context.links;
     latest = response.content;
+    if (typeof response.thinkingText === 'string' && response.thinkingText) latestThinking = response.thinkingText;
     display();
     const citations = extractCitedCommentPairs(latest, links);
     const citedIds = extractCitedCommentIds(latest, links);
@@ -2884,11 +2994,13 @@ async function ask(question) {
     });
     const turnModel = response.model || profile.model || '';
     const turnProfileLabel = profile.label || turnModel;
+    const savedThinking = latestThinking ? latestThinking.slice(0, 50000) : '';
     const turnRecord = {
       id: 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       timestamp: Date.now(),
       question,
       answer: latest,
+      ...(savedThinking ? { thinkingText: savedThinking } : {}),
       provider: profile.provider || '',
       model: turnModel,
       profileId: profile.id || '',
@@ -2904,6 +3016,7 @@ async function ask(question) {
     history.push({ role: 'user', content: question }, {
       role: 'assistant',
       content: latest,
+      ...(savedThinking ? { thinkingText: savedThinking } : {}),
       duration: links.duration,
       comments: citations.slice(0, 300),
       authors: authoredList,
@@ -2932,7 +3045,7 @@ async function ask(question) {
     if (response.context.trimmed) scope.push('Older chat turns omitted from the prompt');
     if (response.metrics?.done_reason === 'length') scope.push('Answer reached the output limit');
     if (scope.length) bubble('note', scope.join(' · '));
-    if (profile.provider === 'ollama') {
+    if (profile.provider === 'ollama' && Number(profile.idleUnloadSeconds) !== IMMEDIATE_LOCAL_UNLOAD) {
       const model = await loadedModel(profile.model).catch(() => acquired.resident);
       if (isCurrent()) {
         updateTelemetryFromResponse({
@@ -2950,7 +3063,7 @@ async function ask(question) {
     status('Ready');
   } catch (error) {
     if (isCurrent()) {
-      if (!answerNode?.textContent) answerNode?.remove();
+      if (!answerNode?.textContent?.trim()) answerNode?.remove();
       bubble('error', error.message);
       status('Couldn’t complete the answer');
       release();
@@ -2960,7 +3073,11 @@ async function ask(question) {
     if (job === task) {
       job = null;
       if (leaseRequested && !signal.aborted && mode === 'ai' && providerSpec(profile?.provider).local) {
-        worker('model-idle').catch(() => {});
+        if (Number(profile?.idleUnloadSeconds) === IMMEDIATE_LOCAL_UNLOAD) {
+          release();
+        } else {
+          worker('model-idle').catch(() => {});
+        }
       }
       if (!success && !askInput.value && mode === 'ai') {
         askInput.value = question;
@@ -3771,13 +3888,26 @@ function fillLlmForm(profile, isNew = false) {
   byId('llm-endpoint').value = draft.endpoint || spec.defaultEndpoint;
   byId('llm-model').value = modelVal;
   const idleSelect = byId('llm-idle-unload');
+  const idleCustom = byId('llm-idle-custom');
   if (idleSelect) {
-    const idleVal = spec.local
-      ? String(draft.idleUnloadSeconds ?? DEFAULT_LOCAL_IDLE_SECONDS)
-      : String(DEFAULT_LOCAL_IDLE_SECONDS);
-    idleSelect.value = [...idleSelect.options].some((opt) => opt.value === idleVal)
-      ? idleVal
-      : String(DEFAULT_LOCAL_IDLE_SECONDS);
+    const idleNum = spec.local
+      ? normalizeIdleUnloadSeconds(draft.idleUnloadSeconds, true)
+      : DEFAULT_LOCAL_IDLE_SECONDS;
+    const idleVal = String(idleNum);
+    const hasPreset = [...idleSelect.options].some((opt) => opt.value === idleVal && opt.value !== 'custom');
+    if (hasPreset) {
+      idleSelect.value = idleVal;
+      if (idleCustom) {
+        idleCustom.hidden = true;
+        idleCustom.value = String(idleNum > 0 ? idleNum : DEFAULT_LOCAL_IDLE_SECONDS);
+      }
+    } else {
+      idleSelect.value = 'custom';
+      if (idleCustom) {
+        idleCustom.hidden = false;
+        idleCustom.value = String(Math.max(1, Math.min(MAX_LOCAL_IDLE_SECONDS, idleNum)));
+      }
+    }
   }
   byId('llm-allow-web-search').checked = !!draft.allowWebSearch;
   byId('llm-pricing-mode').value = draft.pricingMode === 'custom' ? 'custom' : 'auto';
@@ -4002,14 +4132,29 @@ async function testConnection() {
   if (llmTesting) return;
   const values = readLlmForm();
   if (!await ensureFormHost(values.endpoint)) return;
+  const spec = providerSpec(values.provider);
+  const loadsLocalChat = spec.local && values.provider !== 'ollama';
+  const active = activeLlm();
+  const testingActiveSaved = loadsLocalChat && !!active && llmEditingId === active.id
+    && destinationOf(draftProfileForTest(values)) === destinationOf(active);
+  const keepLeasedInAi = testingActiveSaved && mode === 'ai' && values.idleUnloadSeconds !== IMMEDIATE_LOCAL_UNLOAD;
   const button = byId('llm-test');
   const old = button.textContent;
   llmTesting = true;
   button.disabled = true;
   button.textContent = 'Testing…';
-  setLlmStatus('Testing ' + providerSpec(values.provider).label + '…');
+  setLlmStatus('Testing ' + spec.label + '…');
   try {
-    const result = await worker('llm-test', testPayload(values));
+    if (keepLeasedInAi) {
+      const destination = profileDestination(active);
+      leaseRequested = true;
+      leasedDestination = destination;
+      await worker('model-acquire', { profileId: active.id, destination }).catch(() => {});
+    }
+    const result = await worker('llm-test', {
+      ...testPayload(values),
+      unloadAfterTest: loadsLocalChat && !keepLeasedInAi,
+    });
     applyModels(result.models, result.provider || values.provider, result.modelMeta);
     if (!byId('llm-model').value && result.models?.length) {
       byId('llm-model').value = result.models[0];
@@ -4019,13 +4164,13 @@ async function testConnection() {
     setModelStatus(result.mode === 'chat'
       ? 'The selected model answered a test request.'
       : 'Ollama is reachable and lists the selected model.');
-    setLlmStatus('Connected to ' + providerSpec(values.provider).label + '.');
+    setLlmStatus('Connected to ' + spec.label + '.');
     await refreshModelCapabilities({ queryApi: true });
     const testedProfile = draftProfileForTest({
       ...values,
       model: byId('llm-model').value.trim() || values.model,
     });
-    if (!providerSpec(values.provider).local) {
+    if (!spec.local) {
       const freshPricing = await refreshPricingForForm({ force: true });
       if (freshPricing?.entry) setActivePricingEntry(testedProfile, freshPricing.entry);
     }
@@ -4039,6 +4184,10 @@ async function testConnection() {
     llmTesting = false;
     button.disabled = false;
     button.textContent = old;
+    if (keepLeasedInAi) {
+      if (mode !== 'ai') await release();
+      else if (leaseRequested) worker('model-idle').catch(() => {});
+    }
   }
 }
 
@@ -4068,9 +4217,17 @@ function readLlmForm() {
     maxContext: llmCurrentCaps?.contextLength || 0,
     maxOutputTokens: llmCurrentCaps?.maxOutputTokens || llmPricingInfo?.entry?.maxOutputTokens || 0,
     thinkingCapabilities: llmCurrentCaps?.thinking || undefined,
-    idleUnloadSeconds: providerSpec(provider).local
-      ? Math.max(0, Math.min(3600, Math.floor(Number(byId('llm-idle-unload')?.value ?? DEFAULT_LOCAL_IDLE_SECONDS) || 0)))
-      : 0,
+    idleUnloadSeconds: (() => {
+      if (!providerSpec(provider).local) return 0;
+      const selVal = byId('llm-idle-unload')?.value;
+      if (selVal === 'custom') {
+        const rawCustom = Math.floor(Number(byId('llm-idle-custom')?.value));
+        return Number.isFinite(rawCustom) && rawCustom >= 1
+          ? Math.min(MAX_LOCAL_IDLE_SECONDS, rawCustom)
+          : DEFAULT_LOCAL_IDLE_SECONDS;
+      }
+      return normalizeIdleUnloadSeconds(selVal, true);
+    })(),
     allowWebSearch: byId('llm-allow-web-search').checked === true,
     pricingMode: byId('llm-pricing-mode').value === 'custom' ? 'custom' : 'auto',
     pricing: {
@@ -4698,6 +4855,18 @@ byId('llm-rename-btn').addEventListener('click', () => {
   }
 });
 byId('llm-provider').addEventListener('change', applyProviderChange);
+byId('llm-idle-unload')?.addEventListener('change', (event) => {
+  const custom = byId('llm-idle-custom');
+  if (!custom) return;
+  const isCustom = event.target.value === 'custom';
+  custom.hidden = !isCustom;
+  if (isCustom) {
+    if (!Number(custom.value) || Number(custom.value) < 1) custom.value = String(DEFAULT_LOCAL_IDLE_SECONDS);
+    custom.focus();
+    custom.select();
+  }
+  syncLlmDirty();
+});
 byId('llm-model').addEventListener('input', () => {
   const mod = byId('llm-model').value.trim();
   syncDefaultProfileLabel(mod);
@@ -4920,9 +5089,13 @@ chrome.windows?.onFocusChanged?.addListener((windowId) => {
 });
 window.addEventListener('pagehide', () => {
   closing = true;
+  clearTimeout(reconnect);
+  clearTimeout(modelReconnect);
   stopAutoScrollActivity();
   clearTimeout(toastTimer);
+  clearTimeout(toastExitTimer);
   toastTimer = null;
+  toastExitTimer = null;
   stopCountPolling();
   hideRegexErrorTip();
   killSearchWorker();

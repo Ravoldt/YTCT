@@ -506,8 +506,8 @@ export class CommentsView {
     if (show) this.playhead.textContent = formatDuration(this.media.currentTime);
   }
 
-  holdScroll() {
-    this.scrollGuard = performance.now() + 500;
+  holdScroll(ms = 500) {
+    this.scrollGuard = Math.max(this.scrollGuard || 0, performance.now() + ms);
   }
 
   scrollTo(element, { lookAhead = false } = {}) {
@@ -548,9 +548,37 @@ export class CommentsView {
     const max = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
     const clamped = Math.max(0, Math.min(max, next));
     if (Math.abs(clamped - this.list.scrollTop) < 1) return;
-    this.holdScroll();
+    const beforeTop = this.list.scrollTop;
+    if (lookAhead) this.cancelAutoScrollAnimation();
+    const animDuration = Math.max(100, Math.min(2000, Number(this.settings?.autoScrollDurationMs) || 500));
+    this.holdScroll(lookAhead ? animDuration + 250 : 500);
     this.list.scrollTop = clamped;
+    const actualDelta = this.list.scrollTop - beforeTop;
     this.expectedScrollTop = this.list.scrollTop;
+    if (lookAhead && Math.abs(actualDelta) >= 1 && typeof this.inner?.animate === 'function') {
+      const cap = Math.max(240, this.list.clientHeight || 400);
+      const visualDelta = Math.sign(actualDelta) * Math.min(Math.abs(actualDelta), cap);
+      const anim = this.inner.animate(
+        [
+          { transform: `translateY(${visualDelta}px)` },
+          { transform: 'translateY(0px)' },
+        ],
+        {
+          duration: animDuration,
+          easing: AUTO_SCROLL_EASING,
+          fill: 'both',
+        },
+      );
+      this.activeScrollAnim = anim;
+      anim.finished.then(() => {
+        if (this.activeScrollAnim === anim) {
+          this.activeScrollAnim = null;
+          try { anim.cancel(); } catch {}
+        }
+      }, () => {
+        if (this.activeScrollAnim === anim) this.activeScrollAnim = null;
+      });
+    }
   }
 
   cancelAutoScrollAnimation() {
@@ -559,9 +587,10 @@ export class CommentsView {
     this.activeScrollAnim = null;
     // Freeze the scroll position at the exact interrupted frame so cancellation never snaps.
     const remY = readTranslateY(this.inner);
-    if (remY > 0.5) {
+    if (Math.abs(remY) > 0.5) {
       this.holdScroll();
-      this.list.scrollTop = Math.max(0, this.list.scrollTop - remY);
+      const max = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+      this.list.scrollTop = Math.max(0, Math.min(max, this.list.scrollTop - remY));
       this.expectedScrollTop = this.list.scrollTop;
     }
     try { anim.cancel(); } catch {}

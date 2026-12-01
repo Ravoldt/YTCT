@@ -16,6 +16,7 @@ function streamRemote(payload, signal, onUpdate) {
     }
     let settled = false;
     let content = '';
+    let thinkingText = '';
     let thinking = false;
     let usage = null;
     let finish = '';
@@ -53,17 +54,20 @@ function streamRemote(payload, signal, onUpdate) {
       if (settled) return;
       if (message?.type === 'update') {
         content = typeof message.content === 'string' ? message.content : content;
+        thinkingText = typeof message.thinkingText === 'string' ? message.thinkingText : thinkingText;
         thinking = !!message.thinking;
         usage = message.usage || usage;
-        try { onUpdate({ content, thinking, usage }); } catch (error) { settleError(error); }
+        try { onUpdate({ content, thinking, thinkingText, usage }); } catch (error) { settleError(error); }
       } else if (message?.type === 'done') {
         content = typeof message.content === 'string' ? message.content : content;
+        thinkingText = typeof message.thinkingText === 'string' ? message.thinkingText : thinkingText;
         thinking = !!message.thinking;
         usage = message.usage || usage;
         finish = message.finish || '';
         settle({
           content,
           thinking,
+          thinkingText,
           usage,
           rawUsage: message.rawUsage || null,
           rawTimings: message.rawTimings || null,
@@ -109,7 +113,7 @@ export async function askRemote(session, history, question, settings, profile, o
         contextWindow: Number(session.contextWindow) || 0,
       }, signal, (update) => {
         if (String(update.content || '').trim()) visible = true;
-        onChange({ content: update.content, thinking: update.thinking, usage: update.usage, links: context.links });
+        onChange({ content: update.content, thinking: update.thinking, thinkingText: update.thinkingText || '', usage: update.usage, links: context.links });
       });
     } catch (error) {
       signal.throwIfAborted();
@@ -122,6 +126,7 @@ export async function askRemote(session, history, question, settings, profile, o
       return {
         content: result.content,
         thinking: result.thinking,
+        thinkingText: result.thinkingText || '',
         usage: result.usage,
         rawUsage: result.rawUsage,
         rawTimings: result.rawTimings,

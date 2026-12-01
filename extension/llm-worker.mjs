@@ -173,7 +173,7 @@ export function llamaCppUnloadEndpoint(endpoint) {
   return root + '/models/unload';
 }
 
-export async function unloadLocalServerModel({ provider, endpoint, model, profileId = '' } = {}) {
+export async function unloadLocalServerModel({ provider, endpoint, model, profileId = '', key: explicitKey = '' } = {}) {
   if (!model || !endpoint) return { ok: false, skipped: true };
   if (provider !== 'llamacpp' && provider !== 'lmstudio' && provider !== 'openwebui') {
     return { ok: false, unsupported: true };
@@ -187,7 +187,7 @@ export async function unloadLocalServerModel({ provider, endpoint, model, profil
   }
   const { config, keys } = await readState();
   const saved = profileId ? config.profiles.find((row) => row.id === profileId) : null;
-  const key = saved && credentialScope(saved) === credentialScope(profile) ? keyFor(keys, saved) : '';
+  const key = cleanKey(explicitKey) || (saved && credentialScope(saved) === credentialScope(profile) ? keyFor(keys, saved) : '');
   const headers = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -641,8 +641,10 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
   }
 
   if (!spec.local) body.stream_options = { include_usage: true };
-  if (profile.provider === 'lmstudio' && Number(profile.idleUnloadSeconds) > 0) {
-    body.ttl = Math.floor(Number(profile.idleUnloadSeconds));
+  if (profile.provider === 'lmstudio') {
+    const idleSec = Number(profile.idleUnloadSeconds);
+    if (idleSec === -1) body.ttl = 1;
+    else if (idleSec > 0) body.ttl = Math.floor(idleSec);
   }
   const effort = profile.thinkingCapabilities?.supported === false ? '' : reasoningEffort(thinking || profile.thinking);
   if (effort) body.reasoning_effort = effort;
@@ -904,7 +906,7 @@ export async function getLlmModelInfo(message = {}) {
 }
 
 export async function testLlmConnection(message = {}) {
-  const { profile, key } = await requestProfile(message);
+  const { profile, key, savedId } = await requestProfile(message);
   if (providerKeyRequired(profile) && !key) {
     throw new Error('Enter an API key for ' + profile.label + ' before testing.');
   }
@@ -912,6 +914,7 @@ export async function testLlmConnection(message = {}) {
   let models = [];
   let modelMeta = {};
   let modelError;
+  let ranLocalTestChat = false;
   try {
     try {
       const listed = await fetchProviderModels(profile, key, AbortSignal.timeout(15000));
@@ -945,7 +948,9 @@ export async function testLlmConnection(message = {}) {
       if (modelError) throw modelError;
       throw new Error('The provider returned no models. Enter a model ID and test again.');
     }
-    const testTimeoutMs = providerSpecFor(profile).local ? 60000 : 15000;
+    const isLocalChat = providerSpecFor(profile).local && profile.provider !== 'ollama';
+    const testTimeoutMs = isLocalChat ? 60000 : 15000;
+    ranLocalTestChat = isLocalChat;
     const sampleResponse = await testChat(profile, key, AbortSignal.timeout(testTimeoutMs));
     return {
       ok: true, mode: 'chat', provider: profile.provider, models, modelMeta,
@@ -954,6 +959,16 @@ export async function testLlmConnection(message = {}) {
     };
   } catch (error) {
     throw scrubError(error, key);
+  } finally {
+    if (ranLocalTestChat && message.unloadAfterTest === true) {
+      await unloadLocalServerModel({
+        provider: profile.provider,
+        endpoint: profile.endpoint,
+        model: profile.model,
+        profileId: savedId || '',
+        key,
+      }).catch(() => {});
+    }
   }
 }
 
@@ -974,6 +989,7 @@ function mergePlainObject(target, source) {
 
 function makeStreamReader() {
   let content = '';
+  let thinkingText = '';
   let thought = false;
   let usage = null;
   let rawUsage = null;
@@ -1193,7 +1209,10 @@ function makeStreamReader() {
         content += next;
         if (content.length > 1048576) throw new Error('The provider answer exceeded the display limit.');
       }
-      if (reasoning) thought = true;
+      if (reasoning) {
+        thought = true;
+        if (thinkingText.length < 524288) thinkingText += reasoning;
+      }
       if (choice.finish_reason) finish = String(choice.finish_reason);
     }
     const candidate = Array.isArray(data.candidates) ? data.candidates[0] : null;
@@ -1206,6 +1225,7 @@ function makeStreamReader() {
         if (!text) continue;
         if (part.thought === true) {
           thought = true;
+          if (thinkingText.length < 524288) thinkingText += text;
         } else {
           content += text;
           if (content.length > 1048576) throw new Error('The provider answer exceeded the display limit.');
@@ -1236,6 +1256,7 @@ function makeStreamReader() {
     parseLine,
     get content() { return content; },
     get thinking() { return thought; },
+    get thinkingText() { return thinkingText; },
     get usage() { return usage; },
     get rawUsage() { return rawUsage; },
     get rawTimings() { return rawTimings; },
@@ -1328,7 +1349,13 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
       if (!firstContentAt && state.content) firstContentAt = performance.now();
       if ((!state.content && !state.thinking) || Date.now() - last < 100) return;
       last = Date.now();
-      send({ type: 'update', content: state.content, thinking: state.thinking, usage: state.usage });
+      send({
+        type: 'update',
+        content: state.content,
+        thinking: state.thinking,
+        thinkingText: state.thinkingText,
+        usage: state.usage,
+      });
     });
     signal.throwIfAborted();
     if (!reader.done && !reader.finish) throw new Error('The provider stream ended before the model finished. Try again.');
@@ -1346,6 +1373,7 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
       type: 'done',
       content: reader.content,
       thinking: reader.thinking,
+      thinkingText: reader.thinkingText,
       usage: reader.usage,
       rawUsage: reader.rawUsage,
       rawTimings: reader.rawTimings,
