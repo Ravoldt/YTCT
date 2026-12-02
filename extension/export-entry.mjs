@@ -4,11 +4,17 @@ const text = (value, limit = 4096) => typeof value === 'string' ? value.slice(0,
 const count = (value) => Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 const size = (value) => new Blob([JSON.stringify(value)]).size;
 
+function isEmoteHost(hostname) {
+  return cdn.has(hostname)
+    || /^yt\d+\.ggpht\.com$/.test(hostname)
+    || /^lh\d+\.googleusercontent\.com$/.test(hostname);
+}
+
 function emoteUrl(value) {
   try {
     const url = new URL(text(value, 2048));
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return '';
-    if (cdn.has(url.hostname)) return url.href;
+    if (isEmoteHost(url.hostname)) return url.href;
     if (url.hostname === 'www.youtube.com' && /^\/s\/(?:gaming\/)?emoji\//.test(url.pathname)) return url.href;
     return '';
   } catch { return ''; }

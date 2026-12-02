@@ -158,7 +158,9 @@ function safeEmoteUrl(raw) {
   try {
     const url = new URL(raw);
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return '';
-    if (['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com'].includes(url.hostname)) return url.href;
+    if (['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com'].includes(url.hostname)
+      || /^yt\d+\.ggpht\.com$/.test(url.hostname)
+      || /^lh\d+\.googleusercontent\.com$/.test(url.hostname)) return url.href;
     if (url.hostname === 'www.youtube.com' && /^\/s\/(?:gaming\/)?emoji\//.test(url.pathname)) return url.href;
   } catch {}
   return '';
