@@ -1,4 +1,7 @@
-const { maxEntryBytes, markdownSourceKey, sanitizeName, sourceKey, sourceLink } = YTCT;
+const {
+  DEFAULT_COMMENT_LIMIT_MB, compactAvatarUrl, maxCommentsForLimitMB, maxEntryBytesForLimitMB,
+  markdownSourceKey, normalizeCommentSizeLimitMB, sanitizeName, sourceKey, sourceLink, unpackComment,
+} = YTCT;
 const cdn = new Set(['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com']);
 const text = (value, limit = 4096) => typeof value === 'string' ? value.slice(0, limit) : '';
 const count = (value) => Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
@@ -43,7 +46,57 @@ function mediaUrl(value) {
   } catch { return ''; }
 }
 
-function metadata(input, key) {
+export function sanitizeAvatars(raw, maxEntries = 250000) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = Object.create(null);
+  let n = 0;
+  for (const [channelId, val] of Object.entries(raw)) {
+    if (n >= maxEntries) break;
+    const cid = text(channelId, 128).trim();
+    if (!cid || cid === '__proto__' || cid === 'constructor' || cid === 'prototype') continue;
+    const comp = compactAvatarUrl(val);
+    if (!comp) continue;
+    out[cid] = comp;
+    n++;
+  }
+  return n > 0 ? { ...out } : null;
+}
+
+export function normalizeComment(raw, avatars = null) {
+  const comment = unpackComment(raw);
+  if (!comment) return null;
+  const id = text(comment.id, 256);
+  if (!id || typeof comment.text !== 'string') return null;
+  const cleanLikes = (Number.isFinite(comment.likes) ? String(comment.likes) : text(comment.likes, 64)).trim() || '0';
+  const cleanReplyCount = (Number.isFinite(comment.replyCount) ? String(comment.replyCount) : text(comment.replyCount, 64)).trim();
+  const emotes = sanitizeEmotes(comment.emotes);
+  const seq = Number.isFinite(comment.seq) && comment.seq >= 0 ? Math.floor(comment.seq) : null;
+  const authorChannelId = text(comment.authorChannelId, 128);
+  const compAvatar = compactAvatarUrl(comment.avatar);
+  if (compAvatar && authorChannelId && avatars) {
+    if (!Object.hasOwn(avatars, authorChannelId)) avatars[authorChannelId] = compAvatar;
+  }
+  const published = text(comment.published, 512);
+  return {
+    id,
+    parent: text(comment.parent, 256) || null,
+    text: text(comment.text, 32768),
+    author: text(comment.author, 512),
+    authorChannelId,
+    // Deduplicate channel-backed avatars into snapshot.avatars; retain inline avatar only when no channelId exists.
+    ...(!authorChannelId && compAvatar ? { avatar: compAvatar } : {}),
+    published,
+    likes: cleanLikes,
+    replyCount: cleanReplyCount,
+    ...(seq !== null ? { seq } : {}),
+    ...(comment.hearted === true ? { hearted: true } : {}),
+    ...(comment.isCreator === true ? { isCreator: true } : {}),
+    ...(comment.edited === true || /\(edited\)/i.test(published) ? { edited: true } : {}),
+    ...(emotes ? { emotes } : {}),
+  };
+}
+
+export function normalizeMetadata(input = {}, key) {
   const result = { kind: key.split(':')[0], id: key.split(':')[1], url: sourceLink(key).href };
   for (const name of ['title', 'channel', 'channelId', 'collectedAt', 'uploadDate', 'publishDate',
     'publishDateText', 'publishedTime', 'category']) result[name] = text(input[name], 512);
@@ -70,9 +123,16 @@ export function normalizeTranscript(input) {
     ? { ok: true, text: input.text, segments: count(input.segments) } : null;
 }
 
-export function normalizeEntry(key, input) {
-  if (!YTCT.isMediaSource(key) || !input || typeof input !== 'object' || size(input) > maxEntryBytes) {
-    throw new Error('This export exceeds the 8 MiB limit or is invalid.');
+export function normalizeEntry(key, input, { maxLimitMB = DEFAULT_COMMENT_LIMIT_MB, skipSizeCheck = false } = {}) {
+  const limitMB = normalizeCommentSizeLimitMB(maxLimitMB);
+  const maxBytes = maxEntryBytesForLimitMB(limitMB);
+  const maxComments = maxCommentsForLimitMB(limitMB);
+  const limitLabel = Math.round(maxBytes / (1024 * 1024)) + ' MiB';
+  if (!YTCT.isMediaSource(key) || !input || typeof input !== 'object') {
+    throw new Error('This export exceeds the ' + limitLabel + ' limit or is invalid.');
+  }
+  if (!skipSizeCheck && !input.snapshot && size(input) > maxBytes) {
+    throw new Error('This export exceeds the ' + limitLabel + ' limit or is invalid.');
   }
   const stem = sanitizeName(text(input.stem, 180), 180);
   const transcript = normalizeTranscript(input.transcript);
@@ -86,37 +146,25 @@ export function normalizeEntry(key, input) {
   }
   const snapshot = input.snapshot;
   if (sourceKey(snapshot.source) !== key || !Array.isArray(snapshot.comments) || !snapshot.comments.length
-    || snapshot.comments.length > 50000 || !snapshot.metadata || typeof snapshot.metadata !== 'object'
+    || snapshot.comments.length > maxComments || !snapshot.metadata || typeof snapshot.metadata !== 'object'
     || !snapshot.collection || !Array.isArray(snapshot.stats?.errors)) {
     throw new Error('Choose a valid export for the current YouTube video or post.');
   }
+  const avatars = sanitizeAvatars(snapshot.avatars, maxComments) || Object.create(null);
   const seen = new Set();
-  const comments = snapshot.comments.map((comment) => {
-    const id = text(comment?.id, 256);
-    if (!id || seen.has(id) || typeof comment.text !== 'string') throw new Error('The export has invalid or duplicate comments.');
-    seen.add(id);
-    const cleanLikes = (Number.isFinite(comment.likes) ? String(comment.likes) : text(comment.likes, 64)).trim() || '0';
-    const cleanReplyCount = (Number.isFinite(comment.replyCount) ? String(comment.replyCount) : text(comment.replyCount, 64)).trim();
-    const emotes = sanitizeEmotes(comment.emotes);
-    const seq = Number.isFinite(comment.seq) && comment.seq >= 0 ? Math.floor(comment.seq) : null;
-    return {
-      id, parent: text(comment.parent, 256) || null, text: text(comment.text, 32768),
-      author: text(comment.author, 512), authorChannelId: text(comment.authorChannelId, 128),
-      avatar: mediaUrl(comment.avatar), published: text(comment.published, 512),
-      likes: cleanLikes,
-      replyCount: cleanReplyCount,
-      ...(seq !== null ? { seq } : {}),
-      ...(comment.hearted === true ? { hearted: true } : {}),
-      ...(comment.isCreator === true ? { isCreator: true } : {}),
-      ...(comment.edited === true || /\(edited\)/i.test(text(comment.published, 512)) ? { edited: true } : {}),
-      ...(emotes ? { emotes } : {}),
-    };
-  });
+  const comments = [];
+  for (const rawComment of snapshot.comments) {
+    const clean = normalizeComment(rawComment, avatars);
+    if (!clean || seen.has(clean.id)) throw new Error('The export has invalid or duplicate comments.');
+    seen.add(clean.id);
+    comments.push(clean);
+  }
+  const cleanAvatars = Object.keys(avatars).length ? { ...avatars } : null;
   const result = {
     stem,
     snapshot: {
       source: sourceLink(key).href,
-      metadata: metadata(snapshot.metadata, key),
+      metadata: normalizeMetadata(snapshot.metadata, key),
       exportedAt: text(snapshot.exportedAt, 64),
       startedAt: text(snapshot.startedAt, 64) || null,
       reportedCount: count(snapshot.reportedCount),
@@ -130,10 +178,14 @@ export function normalizeEntry(key, input) {
         requests: count(snapshot.stats.requests), attempts: count(snapshot.stats.attempts),
         sort: text(snapshot.stats.sort, 128), errors: snapshot.stats.errors.slice(0, 20).map((error) => text(error, 512)),
       },
+      ...(cleanAvatars ? { avatars: cleanAvatars } : {}),
+      ...(snapshot.hasAvatars === true ? { hasAvatars: true } : {}),
       comments,
     },
     ...(transcript && { transcript }),
   };
-  if (size(result) > maxEntryBytes) throw new Error('This export exceeds the 8 MiB limit.');
+  if (!skipSizeCheck && size(result) > maxBytes) {
+    throw new Error('This export exceeds the ' + limitLabel + ' limit.');
+  }
   return result;
 }

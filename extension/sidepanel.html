@@ -60,6 +60,7 @@
     <span id="collection-status" role="status"></span>
     <div class="collection-actions">
       <span id="new-comments-badge" class="new-comments" hidden></span>
+      <button id="export-full" class="pill" type="button" title="Stream full comment section straight to a file (bypasses in-panel limit)" hidden>Export full</button>
       <button id="collect" class="pill" type="button">Collect</button>
     </div>
   </div>
@@ -276,6 +277,23 @@
               required></label>
           <label>Auto-scroll transition duration (ms) <input name="autoScrollDurationMs" type="number" min="100" max="2000" step="50"
               required></label>
+          <label>In-panel comment limit
+            <select id="comment-size-limit" name="commentSizeLimitMB" class="wide-select">
+              <option value="15">15 MiB (Default · up to 75k)</option>
+              <option value="32">32 MiB (Large · up to 160k)</option>
+              <option value="48">48 MiB (High RAM · up to 240k)</option>
+            </select>
+          </label>
+          <div id="comment-limit-warning" class="settings-warn" role="alert" hidden>
+            <p>Higher in-panel limits use more memory and can slow down search or scrolling on low-end devices. Direct file exports already bypass this limit without loading all comments into the panel.</p>
+            <button type="button" id="ack-large-limit" class="mini-btn">Got it</button>
+          </div>
+          <label>When comments exceed limit
+            <select id="oversized-collect-sort" name="oversizedCollectSort" class="wide-select">
+              <option value="top">Top comments (Default)</option>
+              <option value="newest">Newest comments</option>
+            </select>
+          </label>
           <p class="hint">Highlight times are measured in real seconds regardless of playback speed. When theater mode
             linking is on, toggling theater mode opens and closes the side panel. Auto-scroll pauses briefly when you
             scroll, click, or open a menu.</p>
@@ -298,6 +316,7 @@
           <p id="cache-usage" class="hint" role="status"></p>
           <button type="button" id="import-export" class="pill">Open Markdown or JSON export</button>
           <button type="button" id="load-saved-export" class="pill">Load saved export</button>
+          <button type="button" id="export-full-settings" class="pill">Stream full export to file</button>
           <button type="button" id="clear-cache" class="pill">Clear saved exports</button>
           <button type="button" id="collect-fresh" class="pill">Collect fresh comments</button>
           <p class="hint">Saved copies can outlast a YouTube account change. Load them only from a browser profile you

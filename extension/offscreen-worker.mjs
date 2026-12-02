@@ -68,11 +68,31 @@ export function relayOffscreen(type, payload, receive) {
   };
 }
 
-export function saveDownload(entry, format) {
+function runOffscreen(type, payload) {
   return new Promise((resolve, reject) => {
-    relayOffscreen('download', { entry, format }, (message) => {
+    relayOffscreen(type, payload, (message) => {
       if (message.type === 'done') resolve(true);
       if (message.type === 'error') reject(new Error(message.error));
     });
   });
+}
+
+export function saveDownload(entry, format) {
+  return runOffscreen('download', { entry, format });
+}
+
+export function exportStreamStart({ streamId, filename, mimeType }) {
+  return runOffscreen('export-stream-start', { streamId, filename, mimeType });
+}
+
+export function exportStreamChunk({ streamId, text }) {
+  return runOffscreen('export-stream-chunk', { streamId, text });
+}
+
+export function exportStreamFinish({ streamId }) {
+  return runOffscreen('export-stream-finish', { streamId });
+}
+
+export function exportStreamAbort({ streamId }) {
+  return runOffscreen('export-stream-abort', { streamId }).catch(() => false);
 }

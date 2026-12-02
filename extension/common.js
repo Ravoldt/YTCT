@@ -2,15 +2,181 @@
 
 // Export formats, timestamps, and prompt budgeting shared by the extension contexts.
 globalThis.YTCT = (() => {
-  const maxEntryBytes = 8 * 1024 * 1024;
+  const COMMENT_LIMIT_TIERS = Object.freeze([15, 32, 48]);
+  const DEFAULT_COMMENT_LIMIT_MB = 15;
+  const COMMENT_CHUNK_SIZE = 5000;
+  const AVATAR_SUFFIX_88 = '=s88-c-k-c0x00ffffff-no-rj';
+
+  function normalizeCommentSizeLimitMB(raw) {
+    const n = Math.floor(Number(raw));
+    if (n === 48) return 48;
+    if (n === 32) return 32;
+    return DEFAULT_COMMENT_LIMIT_MB;
+  }
+
+  function maxCommentBytesForLimitMB(limitMB = DEFAULT_COMMENT_LIMIT_MB) {
+    return normalizeCommentSizeLimitMB(limitMB) * 1024 * 1024;
+  }
+
+  function maxEntryBytesForLimitMB(limitMB = DEFAULT_COMMENT_LIMIT_MB) {
+    return (normalizeCommentSizeLimitMB(limitMB) + 4) * 1024 * 1024;
+  }
+
+  function maxCommentsForLimitMB(limitMB = DEFAULT_COMMENT_LIMIT_MB) {
+    return normalizeCommentSizeLimitMB(limitMB) * 5000;
+  }
+
+  function oversizedReportedThresholdForLimitMB(limitMB = DEFAULT_COMMENT_LIMIT_MB) {
+    return Math.min(
+      maxCommentsForLimitMB(limitMB),
+      Math.floor(maxCommentBytesForLimitMB(limitMB) / 320),
+    );
+  }
+
+  const maxEntryBytes = maxEntryBytesForLimitMB(DEFAULT_COMMENT_LIMIT_MB);
 
   const settingsDefaults = Object.freeze({
     format: 'markdown', shareTranscript: false, autoCollect: false, contextWindow: 32768, debugOllama: false, cacheEnabled: false,
     cacheDays: 7, cacheMB: 100, unusedCacheHours: 24, highlightBefore: 3, highlightAfter: 3, replyBatch: 10,
     fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false,
+    commentSizeLimitMB: DEFAULT_COMMENT_LIMIT_MB, largeLimitWarned: false, oversizedCollectSort: 'top',
     autoScrollEnabled: false, autoScrollWpm: 200, autoScrollDurationMs: 500,
     defaultSearchMode: 'fuzzy', semanticSearchEnabled: false, semanticModel: 'arctic-xs', semanticDevice: 'auto',
   });
+
+  function isAllowedAvatarHost(hostname) {
+    return hostname === 'yt3.ggpht.com'
+      || hostname === 'yt3.googleusercontent.com'
+      || hostname === 'i.ytimg.com'
+      || /^yt\d+\.ggpht\.com$/.test(hostname)
+      || /^lh\d+\.googleusercontent\.com$/.test(hostname);
+  }
+
+  function compactAvatarUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim().slice(0, 2048);
+    if (!trimmed) return '';
+    if (trimmed.startsWith('g:') || trimmed.startsWith('p:')) {
+      const rest = trimmed.slice(2);
+      if (!rest || /[\s"'<>\\]/.test(rest) || rest.includes('..')) return '';
+      return trimmed;
+    }
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol !== 'https:' || url.port || url.username || url.password || !isAllowedAvatarHost(url.hostname)) return '';
+      if (url.hostname === 'yt3.ggpht.com') {
+        const path = url.pathname.replace(/^\/+/, '');
+        if (!path) return '';
+        if (path.endsWith(AVATAR_SUFFIX_88)) return 'g:' + path.slice(0, -AVATAR_SUFFIX_88.length);
+        return 'p:' + path;
+      }
+      return url.origin + url.pathname;
+    } catch {
+      return '';
+    }
+  }
+
+  function expandAvatarUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    let candidate = trimmed;
+    if (trimmed.startsWith('g:')) {
+      const rest = trimmed.slice(2).replace(/^\/+/, '');
+      if (!rest || /[\s"'<>\\]/.test(rest) || rest.includes('..')) return '';
+      candidate = 'https://yt3.ggpht.com/' + rest + AVATAR_SUFFIX_88;
+    } else if (trimmed.startsWith('p:')) {
+      const rest = trimmed.slice(2).replace(/^\/+/, '');
+      if (!rest || /[\s"'<>\\]/.test(rest) || rest.includes('..')) return '';
+      candidate = 'https://yt3.ggpht.com/' + rest;
+    }
+    try {
+      const url = new URL(candidate);
+      if (url.protocol !== 'https:' || url.port || url.username || url.password || !isAllowedAvatarHost(url.hostname)) return '';
+      return url.origin + url.pathname;
+    } catch {
+      return '';
+    }
+  }
+
+  function packComment(comment, avatars = null) {
+    if (!comment || typeof comment !== 'object') return null;
+    if (typeof comment.i === 'string' && comment.id === undefined) {
+      if (avatars && comment.c && comment.v) {
+        const comp = compactAvatarUrl(comment.v);
+        if (comp && !Object.hasOwn(avatars, comment.c)) avatars[comment.c] = comp;
+        const { v: _drop, ...rest } = comment;
+        return rest;
+      }
+      return comment;
+    }
+    const id = typeof comment.id === 'string' ? comment.id : '';
+    if (!id) return null;
+    const out = { i: id };
+    if (comment.parent) out.p = String(comment.parent);
+    if (comment.author) out.a = String(comment.author);
+    const channelId = typeof comment.authorChannelId === 'string' ? comment.authorChannelId : '';
+    if (channelId) out.c = channelId;
+    if (comment.text) out.t = String(comment.text);
+    if (comment.published) out.d = String(comment.published);
+    const likes = String(comment.likes ?? '').trim();
+    if (likes && likes !== '0') out.l = likes;
+    const replyCount = String(comment.replyCount ?? '').trim();
+    if (replyCount && replyCount !== '0') out.r = replyCount;
+    if (Number.isFinite(comment.seq) && comment.seq >= 0) out.s = Math.floor(comment.seq);
+    if (comment.hearted === true) out.h = 1;
+    if (comment.isCreator === true) out.k = 1;
+    if (comment.edited === true) out.e = 1;
+    if (comment.emotes && typeof comment.emotes === 'object' && Object.keys(comment.emotes).length) out.m = comment.emotes;
+    const rawAvatar = typeof comment.avatar === 'string' ? comment.avatar : '';
+    if (rawAvatar) {
+      const comp = compactAvatarUrl(rawAvatar);
+      if (comp) {
+        if (channelId && avatars) {
+          if (!Object.hasOwn(avatars, channelId)) avatars[channelId] = comp;
+        } else if (!channelId) {
+          out.v = comp;
+        }
+      }
+    }
+    return out;
+  }
+
+  function unpackComment(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (typeof raw.id === 'string' && raw.i === undefined) return raw;
+    const id = typeof raw.i === 'string' ? raw.i : '';
+    if (!id) return null;
+    const published = typeof raw.d === 'string' ? raw.d : '';
+    const out = {
+      id,
+      parent: typeof raw.p === 'string' && raw.p ? raw.p : null,
+      author: typeof raw.a === 'string' ? raw.a : '',
+      authorChannelId: typeof raw.c === 'string' ? raw.c : '',
+      text: typeof raw.t === 'string' ? raw.t : '',
+      published,
+      likes: typeof raw.l === 'string' && raw.l ? raw.l : '0',
+      replyCount: typeof raw.r === 'string' ? raw.r : '',
+    };
+    if (Number.isFinite(raw.s) && raw.s >= 0) out.seq = Math.floor(raw.s);
+    if (raw.h === 1 || raw.h === true) out.hearted = true;
+    if (raw.k === 1 || raw.k === true) out.isCreator = true;
+    if (raw.e === 1 || raw.e === true || /\(edited\)/i.test(published)) out.edited = true;
+    if (raw.m && typeof raw.m === 'object') out.emotes = raw.m;
+    if (typeof raw.v === 'string' && raw.v) out.avatar = raw.v;
+    return out;
+  }
+
+  function resolveCommentAvatar(comment, avatars = null) {
+    if (!comment || typeof comment !== 'object') return '';
+    const direct = comment.avatar || comment.v || '';
+    if (direct) return expandAvatarUrl(direct);
+    const channelId = comment.authorChannelId || comment.c || '';
+    if (channelId && avatars && Object.hasOwn(avatars, channelId)) {
+      return expandAvatarUrl(avatars[channelId]);
+    }
+    return '';
+  }
 
   function sourceKey(url) {
     try {
@@ -52,24 +218,15 @@ globalThis.YTCT = (() => {
     return Math.round(n);
   }
 
-  function buildMarkdown(data) {
-    const all = data.comments;
-    const tops = all.filter((c) => !c.parent).sort((a, b) => parseLikes(b.likes) - parseLikes(a.likes));
-    const replies = all.filter((c) => c.parent);
-    const byParent = new Map();
-    for (const r of replies) {
-      if (!byParent.has(r.parent)) byParent.set(r.parent, []);
-      byParent.get(r.parent).push(r);
-    }
-
+  function formatMarkdownHeader(data, counts = null) {
     const L = [];
     L.push('# YouTube comments export');
     L.push('');
-    L.push('- Source: ' + data.source);
-    const result = data.collection;
+    L.push('- Source: ' + (data.source || ''));
+    const result = data.collection || { status: 'complete', reason: 'streamed' };
     L.push('- Collection: ' + result.status + ' (' + result.reason + ')');
     if (result.pendingPages) L.push('- Pending API pages: ' + result.pendingPages);
-    const meta = data.metadata;
+    const meta = data.metadata || {};
     if (meta.channel) L.push('- Channel: ' + meta.channel + (meta.channelId ? ' (' + meta.channelId + ')' : ''));
     if (meta.title) L.push('- Title: ' + meta.title);
     const published = meta.publishedTime || meta.publishDateText || meta.uploadDate;
@@ -96,32 +253,56 @@ globalThis.YTCT = (() => {
       L.push('> ' + String(meta.description).split('\n').join('\n> '));
       L.push('');
     }
-    L.push('- Exported: ' + data.exportedAt);
-    L.push(`- Top-level comments: ${tops.length} · replies: ${replies.length} · API pages: ${data.stats.requests}`);
-    if (data.stats.errors.length) L.push('- Warnings: ' + data.stats.errors.slice(0, 5).join('; '));
-    L.push('- Top-level comments sorted by like count (descending); replies in YouTube order.');
+    L.push('- Exported: ' + (data.exportedAt || new Date().toISOString()));
+    if (counts) {
+      L.push(`- Top-level comments: ${counts.tops} · replies: ${counts.replies} · API pages: ${data.stats?.requests || 0}`);
+    } else if (data.reportedCount > 0) {
+      L.push(`- Reported comments: ~${Number(data.reportedCount).toLocaleString()} (streamed export)`);
+    }
+    if (data.stats?.errors?.length) L.push('- Warnings: ' + data.stats.errors.slice(0, 5).join('; '));
+    L.push(counts
+      ? '- Top-level comments sorted by like count (descending); replies in YouTube order.'
+      : '- Streamed directly in YouTube order to minimize browser memory usage.');
     L.push('');
+    return L.join('\n');
+  }
 
-    for (const c of tops) {
-      const topLikes = String(c.likes || '').trim();
-      const topLikeLabel = topLikes && topLikes !== '0' ? ' — ' + topLikes + ' likes' : '';
-      L.push(`## @${c.author || 'unknown'} — ${c.published || 'unknown time'}${topLikeLabel}`);
+  function formatMarkdownThread(c, replies = []) {
+    const L = [];
+    const topLikes = String(c.likes || '').trim();
+    const topLikeLabel = topLikes && topLikes !== '0' ? ' — ' + topLikes + ' likes' : '';
+    L.push(`## @${c.author || 'unknown'} — ${c.published || 'unknown time'}${topLikeLabel}`);
+    L.push('');
+    L.push(c.text || '*(no text attribution — image/emoji only)*');
+    L.push('');
+    if (replies.length) {
+      L.push(`**Replies (${replies.length}):**`);
       L.push('');
-      L.push(c.text || '*(no text attribution — image/emoji only)*');
-      L.push('');
-      const rs = byParent.get(c.id) || [];
-      if (rs.length) {
-        L.push(`**Replies (${rs.length}):**`);
-        L.push('');
-        for (const r of rs) {
-          const replyLikes = String(r.likes || '').trim();
-          const replyLikeLabel = replyLikes && replyLikes !== '0' ? ' · ' + replyLikes + ' likes' : '';
-          L.push(
-            `- **@${r.author || 'unknown'}**${r.published ? ' · ' + r.published : ''}${replyLikeLabel}: ${String(r.text || '').replace(/\n/g, '\n  ')}`
-          );
-        }
-        L.push('');
+      for (const r of replies) {
+        const replyLikes = String(r.likes || '').trim();
+        const replyLikeLabel = replyLikes && replyLikes !== '0' ? ' · ' + replyLikes + ' likes' : '';
+        L.push(
+          `- **@${r.author || 'unknown'}**${r.published ? ' · ' + r.published : ''}${replyLikeLabel}: ${String(r.text || '').replace(/\n/g, '\n  ')}`
+        );
       }
+      L.push('');
+    }
+    return L.join('\n');
+  }
+
+  function buildMarkdown(data) {
+    const all = (data.comments || []).map(unpackComment).filter(Boolean);
+    const tops = all.filter((c) => !c.parent).sort((a, b) => parseLikes(b.likes) - parseLikes(a.likes));
+    const replies = all.filter((c) => c.parent);
+    const byParent = new Map();
+    for (const r of replies) {
+      if (!byParent.has(r.parent)) byParent.set(r.parent, []);
+      byParent.get(r.parent).push(r);
+    }
+
+    const L = [formatMarkdownHeader(data, { tops: tops.length, replies: replies.length })];
+    for (const c of tops) {
+      L.push(formatMarkdownThread(c, byParent.get(c.id) || []));
     }
 
     const known = new Set(tops.map((t) => t.id));
@@ -317,8 +498,17 @@ globalThis.YTCT = (() => {
 
   const importedComments = new WeakMap();
 
+  const unpackedSnapshots = new WeakMap();
+
   function commentsFromExport(entry) {
-    if (entry.snapshot) return entry.snapshot.comments;
+    if (entry.snapshot) {
+      const raw = entry.snapshot.comments || [];
+      if (!raw.length || (typeof raw[0]?.id === 'string' && raw[0]?.i === undefined)) return raw;
+      if (unpackedSnapshots.has(entry.snapshot)) return unpackedSnapshots.get(entry.snapshot);
+      const unpacked = raw.map(unpackComment).filter(Boolean);
+      unpackedSnapshots.set(entry.snapshot, unpacked);
+      return unpacked;
+    }
     if (importedComments.has(entry)) return importedComments.get(entry);
     const comments = [];
     let current;
@@ -490,7 +680,11 @@ globalThis.YTCT = (() => {
   }
 
   return Object.freeze({ settingsDefaults, sourceKey, isMediaSource, sourceLink, formatDuration, parseLikes,
-    buildMarkdown, buildJson, sanitizeName, stamp, markdownSourceKey, exportTimestamp, parseTimestampToSeconds, TIMESTAMP_PATTERN,
+    buildMarkdown, buildJson, formatMarkdownHeader, formatMarkdownThread,
+    sanitizeName, stamp, markdownSourceKey, exportTimestamp, parseTimestampToSeconds, TIMESTAMP_PATTERN,
     commentTimestamps, sidebarPreview, timelineFor, activeTimestamp, activeTimestamps, commentsFromExport, commentRows,
-    buildAiContext, citationLinks, outputTokenBudget, estimatedTokens, maxEntryBytes });
+    buildAiContext, citationLinks, outputTokenBudget, estimatedTokens, maxEntryBytes,
+    COMMENT_LIMIT_TIERS, DEFAULT_COMMENT_LIMIT_MB, COMMENT_CHUNK_SIZE,
+    normalizeCommentSizeLimitMB, maxCommentBytesForLimitMB, maxEntryBytesForLimitMB, maxCommentsForLimitMB,
+    oversizedReportedThresholdForLimitMB, compactAvatarUrl, expandAvatarUrl, packComment, unpackComment, resolveCommentAvatar });
 })();

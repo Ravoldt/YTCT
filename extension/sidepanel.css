@@ -105,7 +105,7 @@ h1 { display: flex; align-items: baseline; gap: 8px; font-size: 21px; font-weigh
 .view-menu-item[aria-checked="true"] { background: var(--active); color: var(--accent); font-weight: 600; }
 .view-menu-item svg, .view-menu-item .svg-icon { width: 18px; height: 18px; flex: 0 0 auto; }
 .playhead-time { font-size: 12px; font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }
-.collection-actions { display: inline-flex; align-items: center; gap: 8px; }
+.collection-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .new-comments { color: var(--accent); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .check { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
@@ -464,6 +464,8 @@ fieldset .range { display: flex; align-items: center; gap: 7px; }
 fieldset input[type="range"] { width: 104px; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
 fieldset output { min-width: 38px; text-align: end; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .hint { color: var(--muted); font-size: 12px; margin: 2px 0 7px; }
+.settings-warn { margin: 4px 0 8px; padding: 8px 10px; border: 1px solid var(--warn-rule); border-radius: 8px; background: var(--warn-bg); color: var(--warn-ink); font-size: 12px; line-height: 1.4; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.settings-warn p { margin: 0; }
 .save-settings { float: right; }
 #settings-form::after { content: ''; display: block; clear: both; }
 @media (max-width: 295px) {

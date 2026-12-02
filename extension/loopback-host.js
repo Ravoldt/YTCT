@@ -1,6 +1,25 @@
 let connection;
 let ollamaFrame;
 const active = new Map();
+const exportStreams = new Map();
+
+function flushExportStreamStrings(stream) {
+  if (!stream?.pendingStrings?.length) return;
+  stream.blobs.push(new Blob(stream.pendingStrings, { type: stream.mimeType }));
+  stream.pendingStrings = [];
+  stream.pendingBytes = 0;
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 
 function connect() {
   if (connection) return;
@@ -10,6 +29,7 @@ function connect() {
     void chrome.runtime.lastError;
     if (connection === port) connection = null;
     for (const stop of active.values()) stop();
+    exportStreams.clear();
   });
   port.onMessage.addListener(({ id, type, payload }) => {
     if (type === 'cancel') return active.get(id)?.();
@@ -19,6 +39,45 @@ function connect() {
     try {
       if (type === 'download') {
         download(payload);
+        send({ type: 'done' });
+      }
+      if (type === 'export-stream-start') {
+        const streamId = String(payload?.streamId || '');
+        if (!streamId) throw new Error('Missing export stream ID.');
+        exportStreams.set(streamId, {
+          filename: String(payload.filename || 'youtube-comments.md'),
+          mimeType: String(payload.mimeType || 'text/markdown;charset=utf-8'),
+          pendingStrings: [],
+          pendingBytes: 0,
+          blobs: [],
+        });
+        send({ type: 'done' });
+      }
+      if (type === 'export-stream-chunk') {
+        const stream = exportStreams.get(String(payload?.streamId || ''));
+        if (!stream) throw new Error('Export stream is not active.');
+        const chunkText = typeof payload?.text === 'string' ? payload.text : '';
+        if (chunkText) {
+          stream.pendingStrings.push(chunkText);
+          stream.pendingBytes += chunkText.length;
+          // Periodically coalesce string fragments into Blob slices so Chromium can back large exports on disk.
+          if (stream.pendingBytes >= 2 * 1024 * 1024) flushExportStreamStrings(stream);
+        }
+        send({ type: 'done' });
+      }
+      if (type === 'export-stream-finish') {
+        const streamId = String(payload?.streamId || '');
+        const stream = exportStreams.get(streamId);
+        if (!stream) throw new Error('Export stream is not active.');
+        exportStreams.delete(streamId);
+        flushExportStreamStrings(stream);
+        const blob = new Blob(stream.blobs, { type: stream.mimeType });
+        stream.blobs = [];
+        triggerBlobDownload(blob, stream.filename);
+        send({ type: 'done' });
+      }
+      if (type === 'export-stream-abort') {
+        exportStreams.delete(String(payload?.streamId || ''));
         send({ type: 'done' });
       }
       if (type === 'provider-chat') {

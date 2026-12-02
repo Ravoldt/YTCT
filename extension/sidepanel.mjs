@@ -3,6 +3,7 @@ import { extractCitedCommentIds, extractCitedCommentPairs, renderAnswer } from '
 import { askOllama, loadedModel } from './ollama.mjs';
 import { askRemote, messageTokens } from './remote.mjs';
 import { normalizeEntry, normalizeTranscript } from './export-entry.mjs';
+import { getExportAvatars, hasIndexedDb, putExportChunked, readExportEntry } from './export-store.mjs';
 import {
   activeFilterList, countActiveFilters, defaultFilters, semanticModelSpec, validateRegex,
 } from './search-engine.mjs';
@@ -132,6 +133,7 @@ let tabIsActive = true;
 let tabWindowFocused = true;
 let pageTabVisible = true;
 let settingsTab = 'general';
+let pendingLargeLimitAck = false;
 let history = [];
 let historyDestination = '';
 let historyHasTranscript = false;
@@ -424,7 +426,7 @@ function tab(action, payload = {}) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error('YouTube did not respond. Reload the page and try again.'));
-    }, action === 'collect' ? 92 * 60000 : 35000);
+    }, action === 'collect' || action === 'direct-export' ? 92 * 60000 : 35000);
     pending.set(id, { resolve, reject, timer });
     try { port.postMessage({ action, id, key: state.key, ...payload }); }
     catch (error) {
@@ -1371,7 +1373,7 @@ function resetView(info) {
   renderAskHistoryButton();
   notice('');
   viewer.reset(info?.key || '');
-  state = info ? { ...info, entry: null, streamMap: null, streamMeta: null } : null;
+  state = info ? { ...info, entry: null, streamMap: null, streamMeta: null, streamAvatars: null, directExportProgress: null } : null;
   for (const request of pending.values()) {
     clearTimeout(request.timer);
     request.reject(new Error('YouTube source changed.'));
@@ -1407,28 +1409,57 @@ function formatCollectedTime(entry) {
   return { text: 'Collected ' + formatted, full: date.toLocaleString() };
 }
 
+async function loadEntryFromIdb(key) {
+  if (!key || !hasIndexedDb()) return null;
+  try {
+    return await readExportEntry(key, { includeAvatars: false });
+  } catch {
+    return null;
+  }
+}
+
+function makeLazyAvatarLoader(key) {
+  if (!key || !hasIndexedDb()) return null;
+  return () => getExportAvatars(key);
+}
+
 function updatePageHeader() {
   byId('source-title').textContent = state?.title || 'Open a YouTube video or post';
   byId('video-tools').hidden = !state;
   byId('ai-mode').disabled = !state;
   if (state) document.documentElement.dataset.theme = state.dark ? 'dark' : 'light';
   const progress = state?.progress || {};
+  const direct = state?.directExportProgress || null;
   const isFinalEntry = !!state?.entry && !state.entry.streaming;
   const partial = isFinalEntry && state.entry.snapshot?.collection?.status === 'partial';
   const limitReached = isFinalEntry && !!state.entry.snapshot?.collection?.limitReached;
   byId('collection').hidden = !state;
+  const exportFullBtn = byId('export-full');
+  if (exportFullBtn) {
+    const showExportFull = !!direct?.running || (isFinalEntry && limitReached && !progress.running);
+    exportFullBtn.hidden = !showExportFull;
+    exportFullBtn.disabled = false;
+    exportFullBtn.textContent = direct?.running ? 'Stop export' : 'Export full';
+    exportFullBtn.title = direct?.running
+      ? 'Stop streaming full comment export'
+      : 'Stream full comment section straight to a file (bypasses in-panel limit)';
+  }
   const collectButton = byId('collect');
   collectButton.textContent = progress.running ? 'Stop' : isFinalEntry ? 'Refresh' : 'Collect';
   collectButton.title = progress.running ? 'Stop collecting comments'
     : isFinalEntry ? 'Check for and collect new comments' : 'Collect comments';
   const newBadge = byId('new-comments-badge');
-  const showNew = !progress.running && isFinalEntry && newCommentsCount > 0;
+  const showNew = !progress.running && !direct?.running && isFinalEntry && newCommentsCount > 0;
   newBadge.hidden = !showNew;
   newBadge.textContent = showNew
     ? '+' + newCommentsCount.toLocaleString() + (newCommentsCount === 1 ? ' New Comment' : ' New Comments')
     : '';
   const statusEl = byId('collection-status');
-  if (progress.running) {
+  if (direct?.running) {
+    const pct = direct.ratio > 0 ? ' (' + Math.round(direct.ratio) + '%)' : '';
+    statusEl.textContent = 'Streaming full export' + (direct.count ? ' · ' + direct.count.toLocaleString() : '') + pct + '…';
+    statusEl.removeAttribute('title');
+  } else if (progress.running) {
     const phaseLabel = progress.phase === 'replies' ? ' replies' : '';
     statusEl.textContent = 'Collecting' + phaseLabel + (progress.count ? ' · ' + progress.count.toLocaleString() : '') + '…';
     statusEl.removeAttribute('title');
@@ -1461,17 +1492,25 @@ function applyStreamBatch(current, batch) {
   if (!current || state !== current || !batch || !Array.isArray(batch.comments)) return;
   if (!current.streamMap) {
     current.streamMap = new Map();
+    current.streamAvatars = Object.create(null);
     current.streamMeta = {
       source: typeof batch.source === 'string' ? batch.source : '',
       metadata: batch.metadata || { kind: current.key.split(':')[0], title: current.title || '' },
       reportedCount: Number(batch.reportedCount) || 0,
     };
   }
+  if (!current.streamAvatars) current.streamAvatars = Object.create(null);
+  if (batch.avatars && typeof batch.avatars === 'object') {
+    for (const [cid, val] of Object.entries(batch.avatars)) {
+      if (cid && val && !Object.hasOwn(current.streamAvatars, cid)) current.streamAvatars[cid] = val;
+    }
+  }
   if (batch.source && !current.streamMeta.source) current.streamMeta.source = batch.source;
   if (batch.metadata) current.streamMeta.metadata = { ...current.streamMeta.metadata, ...batch.metadata };
   if (Number(batch.reportedCount) > 0) current.streamMeta.reportedCount = Number(batch.reportedCount);
   const added = [];
-  for (const comment of batch.comments) {
+  for (const rawComment of batch.comments) {
+    const comment = YTCT.unpackComment(rawComment);
     if (!comment?.id) continue;
     if (!current.streamMap.has(comment.id)) {
       current.streamMap.set(comment.id, comment);
@@ -1487,6 +1526,7 @@ function applyStreamBatch(current, batch) {
       reportedCount: current.streamMeta.reportedCount,
       collection: { status: 'partial', reason: 'collection in progress', pendingPages: 1, limitReached: false },
       stats: { requests: 0, attempts: 0, sort: '', errors: [] },
+      avatars: current.streamAvatars,
       comments: [...current.streamMap.values()],
     },
   };
@@ -1501,16 +1541,20 @@ function applyStreamBatch(current, batch) {
   if (added.length) feedSemanticStreamBatch(added);
 }
 
-function adoptEntry(entry, { checkNow = false, preserveScroll = false } = {}) {
+function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvatarsKey = '' } = {}) {
   if (!state || !entry) return;
   const previous = state.entry;
   const wasStreaming = !!previous?.streaming;
   state.streamMap = null;
   state.streamMeta = null;
+  state.streamAvatars = null;
   state.entry = entry;
   newCommentsCount = 0;
+  const loadAvatars = !entry.snapshot?.avatars && entry.snapshot?.hasAvatars && lazyAvatarsKey
+    ? makeLazyAvatarLoader(lazyAvatarsKey)
+    : null;
   if (wasStreaming || entry.snapshot?.exportedAt !== previous?.snapshot?.exportedAt || entry.markdown !== previous?.markdown || !previous) {
-    viewer.load(entry, { streaming: false, preserveScroll });
+    viewer.load(entry, { streaming: false, preserveScroll, loadAvatars });
     updateSearchUi();
     if (searchMode === 'semantic' && settings.semanticSearchEnabled && !searchIsRegex) {
       ensureSemanticIndexed();
@@ -1993,8 +2037,9 @@ function renderAskHistoryPanel() {
 async function preparePage(current) {
   try {
     const identity = { key: current.key, pageId: current.pageId };
-    const [cached, collected] = await Promise.all([worker('read-cache', identity), tab('load-collected')]);
+    const [cacheInfo, collected] = await Promise.all([worker('cache-check', identity), tab('load-collected')]);
     if (state !== current) return;
+    let loadedFromCache = false;
     if (!current.entry) {
       if (collected?.streaming && Array.isArray(collected.snapshot?.comments)) {
         applyStreamBatch(current, {
@@ -2002,15 +2047,26 @@ async function preparePage(current) {
           metadata: collected.snapshot.metadata || null,
           reportedCount: collected.snapshot.reportedCount || 0,
           completedReplyParents: collected.completedReplyParents || [],
+          avatars: collected.snapshot.avatars || null,
           comments: collected.snapshot.comments,
         });
-      } else if (collected && collected.snapshot?.exportedAt !== cached?.snapshot?.exportedAt && !cached?.markdown) {
+      } else if (collected?.storedInIdb || cacheInfo?.location === 'idb') {
+        const stored = await loadEntryFromIdb(current.key);
+        if (state !== current) return;
+        if (stored) {
+          adoptEntry(stored, { checkNow: true, lazyAvatarsKey: current.key });
+          loadedFromCache = cacheInfo?.location === 'idb' && !cacheInfo.ephemeral;
+        }
+      } else if (cacheInfo?.location === 'legacy' && cacheInfo.entry) {
+        adoptEntry(cacheInfo.entry, { checkNow: true });
+        loadedFromCache = true;
+      } else if (collected?.snapshot) {
         await receiveEntry(current, collected);
-      } else if (cached) {
-        adoptEntry(cached, { checkNow: true });
       }
     }
-    if (cached) await worker('mark-used', identity);
+    if (loadedFromCache || (cacheInfo?.location && cacheInfo.location !== 'none')) {
+      await worker('mark-used', identity);
+    }
     if (state !== current) return;
     await loadLlmConfig();
     const { ['chat:' + tabId]: saved } = await chrome.storage.session.get('chat:' + tabId);
@@ -2103,6 +2159,20 @@ function accept(message) {
   if (message.event === 'notice') notice(message.text);
   if (message.event === 'stream-batch' && message.pageId === state.pageId) {
     applyStreamBatch(state, message.batch);
+  }
+  if (message.event === 'export-ready' && message.pageId === state.pageId) {
+    const current = state;
+    loadEntryFromIdb(current.key).then((entry) => {
+      if (state !== current || !entry) return;
+      adoptEntry(entry, { checkNow: false, lazyAvatarsKey: current.key });
+      if (message.notice) notice(message.notice);
+    }).catch((error) => {
+      if (state === current) notice(error.message);
+    });
+  }
+  if (message.event === 'direct-export-progress' && message.pageId === state.pageId) {
+    state.directExportProgress = message.progress || null;
+    updatePageHeader();
   }
   if (message.event === 'export' && message.pageId === state.pageId) {
     receiveEntry(state, message.entry).catch((error) => notice(error.message));
@@ -3135,19 +3205,74 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
   }
 }
 
+async function runFullDirectExport() {
+  const current = state;
+  if (!current) return;
+  if (current.directExportProgress?.running) {
+    try { await tab('stop'); } catch {}
+    return;
+  }
+  try {
+    const res = await tab('direct-export');
+    if (state === current && res?.ok) {
+      const count = Number(res.count) || 0;
+      showToast(count > 0
+        ? 'Exported ' + count.toLocaleString() + ' comments to file.'
+        : 'Comment export finished.');
+    }
+  } catch (error) {
+    if (state === current) {
+      if (/stopped/i.test(error?.message || '')) showToast('Full export stopped.');
+      else notice(error.message);
+    }
+  }
+}
+
+async function persistEntryToStore(current, entry) {
+  if (hasIndexedDb()) {
+    const stored = await putExportChunked(current.key, entry, {
+      ephemeral: !settings.cacheEnabled,
+      tabId,
+      pageId: current.pageId,
+    });
+    return worker('cache-register', {
+      key: current.key,
+      pageId: current.pageId,
+      bytes: stored.bytes,
+      status: entry.snapshot?.collection?.status || 'imported',
+    });
+  }
+  return worker('write-cache', { key: current.key, pageId: current.pageId, entry });
+}
+
 async function mergeDeltaEntry(current, delta) {
   if (state !== current || !current.entry?.snapshot || !delta) return;
   const wasAutoRefresh = !!current.lastCollectWasAuto;
   current.lastCollectWasAuto = false;
   const base = current.entry.snapshot;
+  const maxComments = YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB);
   const updatedCounts = delta.updatedReplyCounts || {};
   const existing = new Set((base.comments || []).map((comment) => comment.id));
-  const additions = (delta.comments || []).filter((comment) => comment?.id && !existing.has(comment.id));
+  const additions = (delta.comments || [])
+    .map((raw) => YTCT.unpackComment(raw))
+    .filter((comment) => comment?.id && !existing.has(comment.id));
   const updatedBase = (base.comments || []).map((comment) => {
     const nextReplyCount = updatedCounts[comment.id];
     return nextReplyCount ? { ...comment, replyCount: nextReplyCount } : comment;
   });
-  const comments = [...additions, ...updatedBase].slice(0, 50000);
+  let mergedAvatars = base.avatars ? { ...base.avatars } : null;
+  if (!mergedAvatars && base.hasAvatars && hasIndexedDb()) {
+    const storedAvatars = await getExportAvatars(current.key).catch(() => null);
+    if (state !== current) return;
+    if (storedAvatars) mergedAvatars = { ...storedAvatars };
+  }
+  if (delta.avatars && typeof delta.avatars === 'object') {
+    mergedAvatars ||= Object.create(null);
+    for (const [cid, val] of Object.entries(delta.avatars)) {
+      if (cid && val && !Object.hasOwn(mergedAvatars, cid)) mergedAvatars[cid] = val;
+    }
+  }
+  const comments = [...additions, ...updatedBase].slice(0, maxComments);
   const mergedSnapshot = {
     ...base,
     metadata: delta.metadata?.title ? { ...base.metadata, ...delta.metadata } : base.metadata,
@@ -3161,8 +3286,9 @@ async function mergeDeltaEntry(current, delta) {
     collection: {
       ...base.collection,
       status: delta.collection?.status === 'complete' && base.collection?.status === 'complete' ? 'complete' : 'partial',
-      limitReached: !!base.collection?.limitReached || !!delta.collection?.limitReached || comments.length >= 50000,
+      limitReached: !!base.collection?.limitReached || !!delta.collection?.limitReached || comments.length >= maxComments,
     },
+    ...(mergedAvatars ? { avatars: mergedAvatars } : {}),
     comments,
   };
   const mergedRaw = { ...current.entry, snapshot: mergedSnapshot };
@@ -3174,22 +3300,22 @@ async function mergeDeltaEntry(current, delta) {
       showToast(additions.length === 1 ? 'Added 1 new comment.' : 'Added ' + additions.length.toLocaleString() + ' new comments.');
     }
   } else {
-    const normalized = normalizeEntry(current.key, mergedRaw);
+    const normalized = normalizeEntry(current.key, mergedRaw, { maxLimitMB: settings.commentSizeLimitMB });
     if (state !== current) return;
     current.entry = normalized;
     updatePageHeader();
     startCountPolling(current, false);
-    worker('write-cache', { key: current.key, pageId: current.pageId, entry: normalized }).catch(() => { });
+    persistEntryToStore(current, normalized).catch(() => { });
     if (!wasAutoRefresh) showToast('No new comments found.');
   }
 }
 
 async function receiveEntry(current, raw, { preserveScroll = false } = {}) {
-  const entry = normalizeEntry(current.key, raw);
+  const entry = normalizeEntry(current.key, raw, { maxLimitMB: settings.commentSizeLimitMB });
   if (state !== current) return;
-  adoptEntry(entry, { preserveScroll });
-  const { reason } = await worker('write-cache', { key: current.key, pageId: current.pageId, entry });
-  if (reason && state === current) notice(reason);
+  adoptEntry(entry, { preserveScroll, lazyAvatarsKey: hasIndexedDb() ? current.key : '' });
+  const result = await persistEntryToStore(current, entry);
+  if (result?.reason && state === current) notice(result.reason);
 }
 
 async function loadSavedExport() {
@@ -3197,10 +3323,17 @@ async function loadSavedExport() {
   if (!current) return;
   try {
     const identity = { key: current.key, pageId: current.pageId, explicit: true };
-    const entry = await worker('read-cache', identity);
+    const cacheInfo = await worker('cache-check', identity);
+    if (state !== current) return;
+    let entry = null;
+    if (cacheInfo?.location === 'idb') {
+      entry = await loadEntryFromIdb(current.key);
+    } else if (cacheInfo?.location === 'legacy' && cacheInfo.entry) {
+      entry = cacheInfo.entry;
+    }
     if (state !== current) return;
     if (!entry) return settingsError('There is no saved export for this source.');
-    adoptEntry(entry, { checkNow: true });
+    adoptEntry(entry, { checkNow: true, lazyAvatarsKey: cacheInfo.location === 'idb' ? current.key : '' });
     await worker('mark-used', identity);
     closeSettings();
   } catch (error) { settingsError(error.message); }
@@ -3214,10 +3347,19 @@ async function clearSavedExports() {
   } catch (error) { settingsError(error.message); }
 }
 
+function syncCommentLimitWarning() {
+  const select = config.elements.namedItem('commentSizeLimitMB');
+  const box = byId('comment-limit-warning');
+  if (!select || !box) return;
+  const chosen = YTCT.normalizeCommentSizeLimitMB(select.value);
+  box.hidden = !(chosen > YTCT.DEFAULT_COMMENT_LIMIT_MB && !settings.largeLimitWarned && !pendingLargeLimitAck);
+}
+
 async function showSettings() {
   try {
     const value = await worker('settings');
     settings = value.settings;
+    pendingLargeLimitAck = false;
     for (const [name, setting] of Object.entries(settings)) {
       const input = config.elements.namedItem(name);
       if (!input) continue;
@@ -3232,6 +3374,9 @@ async function showSettings() {
     if (wpmInput) wpmInput.disabled = !settings.autoScrollEnabled;
     const durInput = config.elements.namedItem('autoScrollDurationMs');
     if (durInput) durInput.disabled = !settings.autoScrollEnabled;
+    syncCommentLimitWarning();
+    const exportFullSettingsBtn = byId('export-full-settings');
+    if (exportFullSettingsBtn) exportFullSettingsBtn.disabled = !state || !!state.directExportProgress?.running;
     byId('settings-error').hidden = true;
     await loadLlmConfig();
     await loadLlmSpend();
@@ -3258,6 +3403,9 @@ async function saveSettings(event) {
     const input = config.elements.namedItem(name);
     if (!input) continue;
     values[name] = input.type === 'checkbox' ? input.checked : input.value;
+  }
+  if (YTCT.normalizeCommentSizeLimitMB(values.commentSizeLimitMB) > YTCT.DEFAULT_COMMENT_LIMIT_MB || pendingLargeLimitAck) {
+    values.largeLimitWarned = true;
   }
   try {
     settings = (await worker('settings', { values })).settings;
@@ -4409,7 +4557,8 @@ async function importFile(file) {
   if (!file || !state) return;
   const current = state;
   try {
-    if (file.size > YTCT.maxEntryBytes) throw new Error('Choose an export up to 8 MiB.');
+    const maxBytes = YTCT.maxEntryBytesForLimitMB(settings.commentSizeLimitMB);
+    if (file.size > maxBytes) throw new Error('Choose an export up to ' + Math.round(maxBytes / (1024 * 1024)) + ' MiB.');
     const text = await file.text();
     const stem = YTCT.sanitizeName(file.name.replace(/\.(md|markdown|json)$/i, ''), 180) || 'youtube-comments';
     const rawEntry = /\.json$/i.test(file.name)
@@ -4691,6 +4840,7 @@ byId('cancel-embed').addEventListener('click', () => cancelSemanticIndexing({ si
 byId('clear-indexed-comments').addEventListener('click', clearIndexedComments);
 byId('clear-downloaded-models').addEventListener('click', clearDownloadedModels);
 byId('collect').addEventListener('click', () => collect());
+byId('export-full')?.addEventListener('click', () => runFullDirectExport());
 byId('clear-chat').addEventListener('click', () => { clearChat(); });
 askHistoryBtn?.addEventListener('click', () => {
   askHistoryScope = state?.key ? 'current' : 'all';
@@ -4741,8 +4891,14 @@ byId('llm-spend-reset-all').addEventListener('click', async () => {
   } catch {}
 });
 byId('load-saved-export').addEventListener('click', loadSavedExport);
+byId('export-full-settings')?.addEventListener('click', () => { closeSettings(); runFullDirectExport(); });
 byId('clear-cache').addEventListener('click', clearSavedExports);
 byId('collect-fresh').addEventListener('click', () => { closeSettings(); collect(true); });
+config.elements.namedItem('commentSizeLimitMB')?.addEventListener('change', syncCommentLimitWarning);
+byId('ack-large-limit')?.addEventListener('click', () => {
+  pendingLargeLimitAck = true;
+  syncCommentLimitWarning();
+});
 byId('open-settings').addEventListener('click', showSettings);
 byId('close-settings').addEventListener('click', closeSettings);
 dialog.addEventListener('close', () => {

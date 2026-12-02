@@ -1,13 +1,18 @@
 // Isolated-world controls and the fixed collector bridge.
 (() => {
   'use strict';
-  const { sourceKey, isMediaSource, maxEntryBytes, sanitizeName, stamp } = YTCT;
+  const {
+    sourceKey, isMediaSource, sanitizeName, stamp, formatMarkdownHeader, formatMarkdownThread,
+    DEFAULT_COMMENT_LIMIT_MB, normalizeCommentSizeLimitMB,
+  } = YTCT;
   const svgNS = 'http://www.w3.org/2000/svg';
   const documentId = crypto.randomUUID();
   const downloaderId = 'ytct-download';
   const openerId = 'ytct-side-panel';
   const toolbarId = 'ytct-toolbar';
   const pending = new Map();
+  const pendingTransfers = new Map();
+  const activeDirectExports = new Map();
   const panels = new Set();
   const pendingPorts = new Set();
   const bridgeQueue = [];
@@ -17,6 +22,8 @@
   let mountTimer;
   let mediaTimer;
   let media = null;
+  let commentSizeLimitMB = DEFAULT_COMMENT_LIMIT_MB;
+  let oversizedCollectSort = 'top';
 
   async function worker(message) {
     const reply = await chrome.runtime.sendMessage(message);
@@ -40,6 +47,39 @@
       return;
     }
     if (port !== bridgePort || !source || !message || message.key !== source.key || sourceKey(location.href) !== source.key) return;
+    if (message.event === 'finalize-chunk' && typeof message.transferId === 'string' && Array.isArray(message.comments)) {
+      let transfer = pendingTransfers.get(message.transferId);
+      if (!transfer) {
+        transfer = { chunks: new Map(), avatars: Object.create(null) };
+        pendingTransfers.set(message.transferId, transfer);
+      }
+      transfer.chunks.set(Number(message.index) || 0, message.comments);
+      return;
+    }
+    if (message.event === 'finalize-avatars' && typeof message.transferId === 'string' && message.avatars && typeof message.avatars === 'object') {
+      let transfer = pendingTransfers.get(message.transferId);
+      if (!transfer) {
+        transfer = { chunks: new Map(), avatars: Object.create(null) };
+        pendingTransfers.set(message.transferId, transfer);
+      }
+      Object.assign(transfer.avatars, message.avatars);
+      return;
+    }
+    if (message.event === 'direct-export-meta' && typeof message.exportId === 'string') {
+      const exp = activeDirectExports.get(message.exportId);
+      if (exp) exp.onMeta(message.meta);
+      return;
+    }
+    if (message.event === 'direct-export-batch' && typeof message.exportId === 'string') {
+      const exp = activeDirectExports.get(message.exportId);
+      if (exp) exp.onBatch(message.threads || []);
+      return;
+    }
+    if (message.event === 'direct-export-progress' && typeof message.exportId === 'string') {
+      const exp = activeDirectExports.get(message.exportId);
+      if (exp) exp.onProgress(message);
+      return;
+    }
     if (message.event === 'stream-batch' && message.batch && Array.isArray(message.batch.comments)) {
       const b = message.batch;
       if (!source.streamState) {
@@ -48,14 +88,17 @@
           metadata: b.metadata || null,
           reportedCount: Number(b.reportedCount) || 0,
           commentsById: new Map(),
+          avatars: Object.create(null),
           completedReplyParents: new Set(),
         };
       }
       if (b.metadata) source.streamState.metadata = b.metadata;
       if (Number(b.reportedCount) > 0) source.streamState.reportedCount = Number(b.reportedCount);
+      if (b.avatars && typeof b.avatars === 'object') Object.assign(source.streamState.avatars, b.avatars);
       for (const c of b.comments) {
-        if (c?.id && !source.streamState.commentsById.has(c.id)) {
-          source.streamState.commentsById.set(c.id, c);
+        const cid = c?.i || c?.id;
+        if (cid && !source.streamState.commentsById.has(cid)) {
+          source.streamState.commentsById.set(cid, c);
         }
       }
       for (const pid of b.completedReplyParents || []) {
@@ -72,6 +115,7 @@
           phase: typeof b.phase === 'string' ? b.phase.slice(0, 16) : '',
           totalCount: source.streamState.commentsById.size,
           completedReplyParents: Array.isArray(b.completedReplyParents) ? b.completedReplyParents : [],
+          ...(b.avatars ? { avatars: b.avatars } : {}),
           comments: b.comments,
         },
       });
@@ -88,7 +132,7 @@
       };
       refreshDownloads();
       sendAll(stateForPanel());
-      if (source.waitingForTokens && source.autoCollect && !source.stopped && !source.export && !source.job
+      if (source.waitingForTokens && source.autoCollect && !source.stopped && !source.hasStoredExport && !source.job
         && message.progress.count > 0) {
         source.waitingForTokens = false;
         source.retried = true;
@@ -127,7 +171,7 @@
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error('YouTube did not answer the ' + action + ' request. Reload this tab and try again.'));
-      }, action === 'collect' ? 91 * 60000 : 30000);
+      }, action === 'collect' || action === 'direct-export' ? 91 * 60000 : 30000);
       pending.set(id, { key: current.key, resolve, reject, timer });
       const payload = { id, key: current.key, action, ...extra };
       if (bridgePort) bridgePort.postMessage(payload);
@@ -308,6 +352,9 @@
       request.reject(new Error('YouTube source changed.'));
     }
     pending.clear();
+    pendingTransfers.clear();
+    for (const exp of activeDirectExports.values()) exp.abort();
+    activeDirectExports.clear();
     const current = source = { key, pageId: documentId + ':' + ++counter, progress: {}, mounted: false, autoCollect: false };
     async function bindVisit() {
       for (let attempt = 0; source === current; attempt++) {
@@ -323,6 +370,8 @@
         current.mounted = true;
         current.autoCollect = binding?.autoCollect === true;
         linkTheater = binding?.linkTheater === true;
+        if (binding?.commentSizeLimitMB) commentSizeLimitMB = normalizeCommentSizeLimitMB(binding.commentSizeLimitMB);
+        if (binding?.oversizedCollectSort) oversizedCollectSort = binding.oversizedCollectSort === 'newest' ? 'newest' : 'top';
         armTheaterOpen(current);
         refresh();
         sendAll(stateForPanel());
@@ -342,7 +391,7 @@
   }
 
   function scheduleCollection(current) {
-    if (!current?.mounted || !current.autoCollect || current.scheduled || current.export || current.job || current.stopped
+    if (!current?.mounted || !current.autoCollect || current.scheduled || current.hasStoredExport || current.job || current.stopped
       || current.emptyCollected || !isMediaSource(current.key) || document.readyState !== 'complete') return;
     current.scheduled = true;
     const isBackgroundTab = document.visibilityState !== 'visible';
@@ -356,7 +405,7 @@
     const delayMs = isBackgroundTab ? 1500 : 2600;
     current.scheduleTimer = setTimeout(() => {
       current.scheduleTimer = null;
-      if (source !== current || current.stopped || current.export || current.job || current.emptyCollected) return;
+      if (source !== current || current.stopped || current.hasStoredExport || current.job || current.emptyCollected) return;
       if (!isBackgroundTab && document.visibilityState === 'visible' && measure() !== size && (current.measureChecks || 0) < 6) {
         current.measureChecks = (current.measureChecks || 0) + 1;
         current.scheduled = false;
@@ -365,31 +414,6 @@
         collect(current, { background: true }).catch(() => {});
       }
     }, delayMs);
-  }
-
-  function mergeIncrementalSnapshot(baseSnapshot, deltaSnapshot) {
-    const updatedCounts = deltaSnapshot.updatedReplyCounts || {};
-    const byId = new Map();
-    for (const comment of deltaSnapshot.comments || []) byId.set(comment.id, comment);
-    for (const comment of baseSnapshot.comments || []) {
-      if (!byId.has(comment.id)) {
-        const nextReplyCount = updatedCounts[comment.id];
-        byId.set(comment.id, nextReplyCount ? { ...comment, replyCount: nextReplyCount } : comment);
-      }
-    }
-    const comments = [...byId.values()].slice(0, 50000);
-    return {
-      ...baseSnapshot,
-      metadata: deltaSnapshot.metadata?.title ? { ...baseSnapshot.metadata, ...deltaSnapshot.metadata } : baseSnapshot.metadata,
-      exportedAt: deltaSnapshot.exportedAt || new Date().toISOString(),
-      reportedCount: Math.max(deltaSnapshot.reportedCount || 0, baseSnapshot.reportedCount || 0, comments.length),
-      collection: {
-        ...baseSnapshot.collection,
-        status: deltaSnapshot.collection?.status === 'complete' && baseSnapshot.collection?.status === 'complete' ? 'complete' : 'partial',
-        limitReached: !!baseSnapshot.collection?.limitReached || !!deltaSnapshot.collection?.limitReached || comments.length >= 50000,
-      },
-      comments,
-    };
   }
 
   function collect(current, { background = false, fresh = false, refresh = false, knownIds = null, knownAllIds = null, knownReplyCounts = null, baselineCount = 0 } = {}) {
@@ -408,11 +432,14 @@
       current.progress = { running: true, ratio: 0, phase: 'top' };
       refreshDownloads();
       sendAll(stateForPanel());
-      const { snapshot, result, incremental } = await page('collect', current, {
+      const { result, incremental, transferId, meta } = await page('collect', current, {
         background, fresh, refresh, knownIds, knownAllIds, knownReplyCounts, baselineCount,
+        commentSizeLimitMB, oversizedCollectSort,
       });
+      const transfer = transferId ? pendingTransfers.get(transferId) : null;
+      if (transferId) pendingTransfers.delete(transferId);
       if (source !== current) return null;
-      if (!snapshot) {
+      if (!meta) {
         if (result?.status === 'stopped') return null;
         if (result?.empty === true) {
           current.emptyCollected = true;
@@ -429,25 +456,71 @@
         throw new Error(result?.reason || 'YouTube returned no comments.');
       }
       current.streamState = null;
-      if (!snapshot.metadata || !Array.isArray(snapshot.comments)
-        || new Blob([JSON.stringify(snapshot)]).size > maxEntryBytes - 1024) {
-        throw new Error('YouTube returned an invalid or oversized comment export.');
-      }
+      const orderedIndices = transfer ? [...transfer.chunks.keys()].sort((a, b) => a - b) : [];
       if (incremental) {
-        if (current.export?.snapshot) {
-          const merged = mergeIncrementalSnapshot(current.export.snapshot, snapshot);
-          if (new Blob([JSON.stringify(merged)]).size <= maxEntryBytes - 1024) {
-            current.export = { ...current.export, snapshot: merged };
-          }
+        const deltaComments = [];
+        for (const idx of orderedIndices) {
+          const slice = transfer.chunks.get(idx);
+          if (Array.isArray(slice)) deltaComments.push(...slice);
         }
-        sendAll({ event: 'export-delta', key: current.key, pageId: current.pageId, delta: snapshot });
-        return { incremental: true, delta: snapshot };
+        const delta = {
+          ...meta,
+          ...(transfer && Object.keys(transfer.avatars).length ? { avatars: transfer.avatars } : {}),
+          comments: deltaComments,
+        };
+        sendAll({ event: 'export-delta', key: current.key, pageId: current.pageId, delta });
+        return { incremental: true, count: deltaComments.length };
       }
-      const meta = snapshot.metadata;
-      const stem = sanitizeName([meta.channel, meta.title, stamp(new Date(snapshot.startedAt || Date.now()))].filter(Boolean).join(' '), 180).replace(/\s+/g, '_');
-      const entry = current.export = { snapshot, stem };
-      sendAll({ event: 'export', key: current.key, pageId: current.pageId, entry, notice: current.notice });
-      return entry;
+      const m = meta.metadata || {};
+      const stem = sanitizeName([m.channel, m.title, stamp(new Date(meta.startedAt || Date.now()))].filter(Boolean).join(' '), 180).replace(/\s+/g, '_');
+      // Stream 5,000-comment chunks straight into shared IndexedDB via background.mjs so neither
+      // content.js nor any single IPC message retains the full comment array.
+      for (const idx of orderedIndices) {
+        const slice = transfer.chunks.get(idx);
+        transfer.chunks.delete(idx);
+        if (!Array.isArray(slice) || !slice.length) continue;
+        await worker({
+          type: 'tab-handoff-chunk',
+          key: current.key,
+          pageId: current.pageId,
+          transferId,
+          index: idx,
+          comments: slice,
+        });
+      }
+      if (transfer) {
+        const avEntries = Object.entries(transfer.avatars);
+        transfer.avatars = Object.create(null);
+        for (let i = 0; i < avEntries.length; i += 10000) {
+          await worker({
+            type: 'tab-handoff-avatars',
+            key: current.key,
+            pageId: current.pageId,
+            transferId,
+            avatars: Object.fromEntries(avEntries.slice(i, i + 10000)),
+          });
+        }
+      }
+      const fin = await worker({
+        type: 'tab-handoff-finish',
+        key: current.key,
+        pageId: current.pageId,
+        transferId,
+        stem,
+        meta,
+      });
+      if (source !== current) return null;
+      current.hasStoredExport = true;
+      current.storedExportedAt = meta.exportedAt || '';
+      current.storedComplete = meta.collection?.status === 'complete' && !meta.collection?.limitReached;
+      sendAll({
+        event: 'export-ready',
+        key: current.key,
+        pageId: current.pageId,
+        exportedAt: meta.exportedAt || '',
+        notice: current.notice || fin?.reason || '',
+      });
+      return { storedInIdb: true, exportedAt: meta.exportedAt || '', bytes: fin?.bytes || 0 };
     };
     const locks = window.navigator?.locks;
     current.job = (locks ? locks.request('ytct-extension:' + current.key, action) : action()).catch((error) => {
@@ -471,6 +544,167 @@
     return current.job;
   }
 
+  // Decoupled streaming direct-export: streams collected threads straight into an offscreen
+  // Blob download without applying the in-panel limit or loading CommentsView / search-worker.
+  async function directExport(current) {
+    if (!current?.mounted || current.directExportJob) return current?.directExportJob || false;
+    const exportId = crypto.randomUUID();
+    const runExport = async () => {
+      let streamId = '';
+      let format = 'markdown';
+      let wroteAnyJson = false;
+      let aborted = false;
+      let writeChain = Promise.resolve();
+      let streamError = null;
+
+      const queueWrite = (fn) => {
+        writeChain = writeChain.then(() => {
+          if (aborted || streamError) return;
+          return fn();
+        }).catch((err) => {
+          streamError ||= err;
+        });
+      };
+
+      const handle = {
+        onMeta(meta) {
+          queueWrite(async () => {
+            const m = meta?.metadata || {};
+            const stem = sanitizeName([m.channel, m.title, stamp(new Date(meta?.startedAt || Date.now()))].filter(Boolean).join(' '), 180).replace(/\s+/g, '_');
+            const started = await worker({
+              type: 'direct-export-start',
+              key: current.key,
+              pageId: current.pageId,
+              stem,
+            });
+            streamId = started.streamId;
+            format = started.format || 'markdown';
+            if (format === 'json') {
+              const prefix = {
+                source: meta.source || location.href,
+                metadata: m,
+                exportedAt: meta.exportedAt || new Date().toISOString(),
+                startedAt: meta.startedAt || null,
+                reportedCount: meta.reportedCount || 0,
+              };
+              const open = JSON.stringify(prefix, null, 2);
+              await worker({
+                type: 'direct-export-chunk',
+                streamId,
+                text: open.slice(0, -2) + ',\n  "comments": [\n',
+              });
+            } else {
+              await worker({
+                type: 'direct-export-chunk',
+                streamId,
+                text: formatMarkdownHeader({
+                  source: meta.source || location.href,
+                  metadata: m,
+                  exportedAt: meta.exportedAt || new Date().toISOString(),
+                  reportedCount: meta.reportedCount || 0,
+                  collection: { status: 'complete', reason: 'streamed direct export' },
+                  stats: { requests: 0, errors: [] },
+                }, null) + '\n',
+              });
+            }
+          });
+        },
+        onBatch(threads) {
+          queueWrite(async () => {
+            if (!streamId || !threads.length) return;
+            let text = '';
+            if (format === 'json') {
+              for (const group of threads) {
+                const list = [];
+                if (group.top) list.push(group.top);
+                for (const r of group.replies || []) list.push(r);
+                for (const item of list) {
+                  text += (wroteAnyJson ? ',\n' : '') + '    ' + JSON.stringify(item);
+                  wroteAnyJson = true;
+                }
+              }
+            } else {
+              for (const group of threads) {
+                if (group.top) {
+                  text += formatMarkdownThread(group.top, group.replies || []) + '\n';
+                } else if (group.replies?.length) {
+                  for (const r of group.replies) {
+                    const rl = String(r.likes || '').trim();
+                    const likeLabel = rl && rl !== '0' ? ' · ' + rl + ' likes' : '';
+                    text += `- **@${r.author || 'unknown'}**${r.published ? ' · ' + r.published : ''}${likeLabel}: ${String(r.text || '').replace(/\n/g, ' ')}\n`;
+                  }
+                  text += '\n';
+                }
+              }
+            }
+            if (text) await worker({ type: 'direct-export-chunk', streamId, text });
+          });
+        },
+        onProgress(msg) {
+          current.directProgress = {
+            running: true,
+            ratio: Number.isFinite(msg.ratio) ? Math.min(100, Math.max(0, msg.ratio)) : 0,
+            count: Number(msg.count) || 0,
+            reported: Number(msg.reported) || 0,
+          };
+          refreshDownloads();
+          sendAll({ event: 'direct-export-progress', key: current.key, pageId: current.pageId, progress: current.directProgress });
+        },
+        abort() {
+          aborted = true;
+          if (streamId) {
+            const sid = streamId;
+            streamId = '';
+            worker({ type: 'direct-export-abort', streamId: sid }).catch(() => {});
+          }
+        },
+      };
+
+      activeDirectExports.set(exportId, handle);
+      current.directProgress = { running: true, ratio: 0, count: 0, reported: 0 };
+      refreshDownloads();
+      sendAll({ event: 'direct-export-progress', key: current.key, pageId: current.pageId, progress: current.directProgress });
+      try {
+        const summary = await page('direct-export', current, { exportId });
+        await writeChain;
+        if (streamError) throw streamError;
+        if (!streamId) throw new Error('YouTube returned no comments to export.');
+        if (format === 'json') {
+          const footer = '\n  ],\n  "collection": ' + JSON.stringify({
+            status: summary.status || 'complete',
+            reason: summary.reason || 'continuations exhausted',
+            pendingPages: 0,
+            limitReached: false,
+          }) + ',\n  "stats": ' + JSON.stringify({
+            requests: summary.requests || 0,
+            attempts: summary.attempts || 0,
+            sort: summary.sort || '',
+            errors: summary.errors || [],
+          }) + '\n}\n';
+          await worker({ type: 'direct-export-chunk', streamId, text: footer });
+        }
+        const sid = streamId;
+        streamId = '';
+        await worker({ type: 'direct-export-finish', streamId: sid });
+        return { ok: true, count: (summary.tops || 0) + (summary.replies || 0), status: summary.status };
+      } catch (err) {
+        handle.abort();
+        throw err;
+      } finally {
+        activeDirectExports.delete(exportId);
+        current.directProgress = null;
+        if (current === source) {
+          refreshDownloads();
+          sendAll({ event: 'direct-export-progress', key: current.key, pageId: current.pageId, progress: null });
+        }
+      }
+    };
+    current.directExportJob = runExport().finally(() => {
+      current.directExportJob = null;
+    });
+    return current.directExportJob;
+  }
+
   async function download() {
     const current = source;
     if (!current?.mounted || current.download) return;
@@ -479,9 +713,10 @@
     try {
       const identity = { key: current.key, pageId: current.pageId };
       if (current.job) await current.job;
-      if (!current.export && await worker({ type: 'download-cache', ...identity })) return;
-      const entry = current.export || await collect(current);
-      if (entry && !entry.incremental && current === source) await worker({ type: 'download-export', ...identity, entry });
+      // If a complete export is already cached in IndexedDB, stream it straight from storage.
+      if (await worker({ type: 'download-cache', ...identity })) return;
+      // Otherwise run decoupled streaming direct-export (bypasses in-panel limit & memory load).
+      if (current === source) await directExport(current);
     } finally {
       current.download = false;
       if (current === source) refreshDownloads();
@@ -595,10 +830,13 @@
     const button = document.getElementById(downloaderId);
     if (!button) return;
     const current = source;
-    const ratio = current?.progress?.ratio || 0;
-    const running = current?.progress?.running;
-    const label = running ? (current.download ? 'Download queued' : 'Download comments when ready') + ' (' + ratio + '%)'
-      : current?.notice || 'Download comments';
+    const directRunning = !!current?.directProgress?.running;
+    const ratio = directRunning ? (current.directProgress.ratio || 0) : (current?.progress?.ratio || 0);
+    const running = directRunning || !!current?.progress?.running;
+    const label = directRunning
+      ? 'Exporting comments (' + (current.directProgress.count || 0).toLocaleString() + (ratio ? ' · ' + ratio + '%' : '') + ')'
+      : running ? (current.download ? 'Download queued' : 'Download comments when ready') + ' (' + ratio + '%)'
+        : current?.notice || 'Download comments';
     button.title = label;
     button.setAttribute('aria-label', label);
     const ring = button.querySelector('.ytct-progress');
@@ -1046,6 +1284,12 @@
       if (linkTheater) armTheaterOpen(source);
       else if (source) source.pendingTheaterOpen = false;
     }
+    if (message.commentSizeLimitMB !== undefined) {
+      commentSizeLimitMB = normalizeCommentSizeLimitMB(message.commentSizeLimitMB);
+    }
+    if (typeof message.oversizedCollectSort === 'string') {
+      oversizedCollectSort = message.oversizedCollectSort === 'newest' ? 'newest' : 'top';
+    }
   });
 
   window.addEventListener('keydown', (event) => {
@@ -1132,7 +1376,9 @@
       async function handle() {
         if (message.action === 'seek') return seek(message.seconds);
         if (message.action === 'load-collected') {
-          if (current.export) return current.export;
+          if (current.hasStoredExport) {
+            return { storedInIdb: true, exportedAt: current.storedExportedAt || '' };
+          }
           if (current.streamState?.commentsById?.size) {
             return {
               streaming: true,
@@ -1143,11 +1389,15 @@
                 reportedCount: current.streamState.reportedCount,
                 collection: { status: 'partial', reason: 'collection in progress', pendingPages: 1, limitReached: false },
                 stats: { requests: 0, attempts: 0, sort: '', errors: [] },
+                ...(Object.keys(current.streamState.avatars || {}).length ? { avatars: { ...current.streamState.avatars } } : {}),
                 comments: [...current.streamState.commentsById.values()],
               },
             };
           }
           return null;
+        }
+        if (message.action === 'direct-export') {
+          return directExport(current);
         }
         if (message.action === 'prioritize-replies') {
           return page('prioritize-replies', current, { commentId: String(message.commentId || '') });

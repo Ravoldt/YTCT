@@ -305,12 +305,7 @@ function button(label, style, action) {
 }
 
 function safeAvatar(raw) {
-  try {
-    const url = new URL(raw);
-    if (url.protocol === 'https:' && !url.port && !url.username && !url.password
-      && ['yt3.ggpht.com', 'yt3.googleusercontent.com'].includes(url.hostname)) return url.href;
-  } catch {}
-  return '';
+  return YTCT.expandAvatarUrl ? YTCT.expandAvatarUrl(raw) : '';
 }
 
 function likesOf(thread) {
@@ -705,6 +700,7 @@ export class CommentsView {
       media: null, active: new Map(), lastHighlightedId: null, focused: null, focusedTimer: null, jumpReply: null,
       first: 0, last: PAGE_SIZE, entry: null, scrollGuard: 0, expectedScrollTop: null,
       isStreaming: false, autoScrollCarryMs: 0,
+      avatars: null, avatarLoader: null, avatarLoadPromise: null, avatarLoadSeq: (this.avatarLoadSeq || 0) + 1,
     });
     this.expanded = new Map();
     this.expandedStacks = new Set();
@@ -727,10 +723,51 @@ export class CommentsView {
     });
   }
 
-  load(entry, { streaming = false, completedReplyParents = null, preserveScroll = false } = {}) {
+  attachAvatarImage(avatarEl, avatarUrl) {
+    if (!avatarEl || !avatarUrl || avatarEl.querySelector?.('img')) return;
+    const image = document.createElement('img');
+    image.referrerPolicy = 'no-referrer';
+    image.alt = '';
+    image.loading = 'lazy';
+    image.src = avatarUrl;
+    image.addEventListener('error', () => image.remove(), { once: true });
+    avatarEl.append(image);
+  }
+
+  requestLazyAvatars() {
+    if (this.avatars || !this.avatarLoader || this.avatarLoadPromise) return;
+    const seq = this.avatarLoadSeq;
+    const loader = this.avatarLoader;
+    this.avatarLoadPromise = Promise.resolve()
+      .then(() => loader())
+      .then((map) => {
+        if (seq !== this.avatarLoadSeq) return;
+        this.avatars = map && typeof map === 'object' ? map : Object.create(null);
+        this.hydrateRenderedAvatars();
+      })
+      .catch(() => {
+        if (seq === this.avatarLoadSeq) this.avatarLoadPromise = null;
+      });
+  }
+
+  hydrateRenderedAvatars() {
+    if (!this.avatars || !this.nodes?.size) return;
+    for (const row of this.nodes.values()) {
+      if (!row.avatarEl || row.avatarHydrated) continue;
+      const url = YTCT.resolveCommentAvatar ? YTCT.resolveCommentAvatar(row.record, this.avatars) : '';
+      if (url) {
+        this.attachAvatarImage(row.avatarEl, url);
+        row.avatarHydrated = true;
+      }
+    }
+  }
+
+  load(entry, { streaming = false, completedReplyParents = null, preserveScroll = false, loadAvatars = null } = {}) {
     if (!streaming && !this.isStreaming && this.entry === entry) return;
     const hadEntry = !!this.entry && this.records.length > 0;
     const wasStreaming = this.isStreaming;
+    const prevExportedAt = this.entry?.snapshot?.exportedAt || '';
+    const nextExportedAt = entry?.snapshot?.exportedAt || '';
     const keepPosition = hadEntry && (preserveScroll || streaming || wasStreaming);
     let anchorId = null;
     let anchorBeforeTop = null;
@@ -746,6 +783,23 @@ export class CommentsView {
       }
     }
     this.isStreaming = !!streaming;
+    if (entry?.snapshot?.avatars && typeof entry.snapshot.avatars === 'object') {
+      this.avatars = entry.snapshot.avatars;
+      this.avatarLoader = null;
+      this.avatarLoadPromise = null;
+    } else if (typeof loadAvatars === 'function') {
+      if (!streaming && (!wasStreaming || prevExportedAt !== nextExportedAt)) {
+        this.avatarLoadSeq = (this.avatarLoadSeq || 0) + 1;
+        this.avatars = null;
+        this.avatarLoadPromise = null;
+      }
+      this.avatarLoader = loadAvatars;
+    } else if (!streaming) {
+      this.avatarLoadSeq = (this.avatarLoadSeq || 0) + 1;
+      this.avatars = null;
+      this.avatarLoader = null;
+      this.avatarLoadPromise = null;
+    }
     if (completedReplyParents) {
       for (const pid of completedReplyParents) {
         if (pid) {
@@ -1482,15 +1536,15 @@ export class CommentsView {
     avatar.className = byCreator ? 'avatar creator-avatar' : 'avatar';
     avatar.setAttribute('aria-hidden', 'true');
     avatar.textContent = (record.author || '?').slice(0, 1).toUpperCase();
-    const avatarUrl = safeAvatar(record.avatar);
+    const avatarUrl = YTCT.resolveCommentAvatar
+      ? YTCT.resolveCommentAvatar(record, this.avatars)
+      : safeAvatar(record.avatar);
+    let avatarHydrated = false;
     if (avatarUrl) {
-      const image = document.createElement('img');
-      image.referrerPolicy = 'no-referrer';
-      image.alt = '';
-      image.loading = 'lazy';
-      image.src = avatarUrl;
-      image.addEventListener('error', () => image.remove(), { once: true });
-      avatar.append(image);
+      this.attachAvatarImage(avatar, avatarUrl);
+      avatarHydrated = true;
+    } else if (record.authorChannelId && !this.avatars && this.avatarLoader) {
+      this.requestLazyAvatars();
     }
     const body = document.createElement('div');
     body.className = 'entry-body';
@@ -1578,7 +1632,7 @@ export class CommentsView {
       element.prepend(spacer);
     }
 
-    const row = { element, text, actions, more, record, displayed: null, highlightKey: '', clamp: null };
+    const row = { element, text, actions, more, record, avatarEl: avatar, avatarHydrated, displayed: null, highlightKey: '', clamp: null };
     this.nodes.set(record.id, row);
     return row;
   }

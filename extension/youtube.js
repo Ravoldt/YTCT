@@ -38,16 +38,63 @@
   const MAX_PAGE_ATTEMPTS = 5;
   const PAGE_TIMEOUT_MS = 30000;
   const DEADLINE_MINUTES = 90; // hard wall-clock guard for very large sections
-  const MAX_CEILING = 25000; // absolute request ceiling, even if YouTube keeps yielding
-  const MAX_COMMENT_BYTES = 6 * 1024 * 1024;
+  const MAX_CEILING = 35000; // absolute request ceiling, even if YouTube keeps yielding
+  const DEFAULT_LIMIT_MB = 15;
+  const FINALIZE_CHUNK_SIZE = 5000;
+  const AVATAR_SUFFIX_88 = '=s88-c-k-c0x00ffffff-no-rj';
   const encoder = new TextEncoder();
 
-  function createCollectionState() {
+  function normalizeLimitMB(raw) {
+    const n = Math.floor(Number(raw));
+    if (n === 48) return 48;
+    if (n === 32) return 32;
+    return DEFAULT_LIMIT_MB;
+  }
+
+  function compactAvatarUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim().slice(0, 2048);
+    if (!trimmed) return '';
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol !== 'https:' || url.port || url.username || url.password) return '';
+      const h = url.hostname;
+      const allowed = h === 'yt3.ggpht.com' || h === 'yt3.googleusercontent.com' || h === 'i.ytimg.com'
+        || /^yt\d+\.ggpht\.com$/.test(h) || /^lh\d+\.googleusercontent\.com$/.test(h);
+      if (!allowed) return '';
+      if (h === 'yt3.ggpht.com') {
+        const path = url.pathname.replace(/^\/+/, '');
+        if (!path) return '';
+        if (path.endsWith(AVATAR_SUFFIX_88)) return 'g:' + path.slice(0, -AVATAR_SUFFIX_88.length);
+        return 'p:' + path;
+      }
+      return url.origin + url.pathname;
+    } catch {
+      return '';
+    }
+  }
+
+  function createCollectionState(options = {}) {
+    const limitMB = normalizeLimitMB(options.limitMB);
+    const limitBytes = limitMB * 1024 * 1024;
+    const maxComments = limitMB * 5000;
+    const oversizedThreshold = Math.min(maxComments, Math.floor(limitBytes / 320));
     return {
       running: false,
       aborted: false,
       phase: 'idle',
+      limitMB,
+      limitBytes,
+      maxComments,
+      oversizedThreshold,
+      oversizedCollectSort: options.oversizedCollectSort === 'newest' ? 'newest' : 'top',
+      directExport: options.directExport === true,
       comments: new Map(),
+      avatars: Object.create(null),
+      pendingAvatars: Object.create(null),
+      collectedTotal: 0,
+      collectedTops: 0,
+      collectedReplies: 0,
       commentBytes: 0,
       limitReached: false,
       queue: [],
@@ -89,6 +136,15 @@
       updatedReplyCounts: null,
       result: { status: 'idle', reason: 'collection has not run' },
     };
+  }
+
+  function clearRetainedComments() {
+    state.comments.clear();
+    state.avatars = Object.create(null);
+    state.pendingAvatars = Object.create(null);
+    state.pendingStreamBatch.length = 0;
+    state.commentBytes = 0;
+    state.updatedReplyCounts = null;
   }
 
   const state = createCollectionState();
@@ -161,14 +217,17 @@
   }
 
   let transcriptController = null;
+  let activeDirectExport = null;
   let lastProgress = 0;
   const pageFetch = window.fetch.bind(window);
   function syncCollectionSource() {
     const key = sourceKey();
     if (key === collectionSource) return;
     activeCollection?.controller.abort(new Error('Source changed.'));
+    activeDirectExport?.controller.abort(new Error('Source changed.'));
     transcriptController?.abort(new Error('Source changed.'));
     activeCollection = null;
+    activeDirectExport = null;
     collectionSource = key;
     sourceGeneration++;
     savedSeedToken = null;
@@ -288,8 +347,8 @@
     return data.frameworkUpdates?.entityBatchUpdate?.mutations || [];
   }
 
-  function harvestEntities(data, parentId, fromCapture) {
-    let added = 0;
+  function parseMutations(data, parentId, fromCapture) {
+    const out = [];
     const mutations = commentMutations(data);
     const heartByKey = new Map();
     for (const m of mutations) {
@@ -320,11 +379,7 @@
       const p = m?.payload?.commentEntityPayload;
       if (!p?.properties || (fromCapture && p.properties.replyLevel > 0)) continue;
       const cid = p.properties.commentId;
-      if (!cid || state.comments.has(cid)) continue;
-      if (state.incremental) {
-        if (!parentId && state.knownTopIds?.has(cid)) continue;
-        if (parentId && state.knownAllIds?.has(cid)) continue;
-      }
+      if (!cid) continue;
       const published = p.properties.publishedTime || '';
       const toolbarKey = p.properties.toolbarStateKey || toolbarKeyByCommentId.get(cid) || '';
       const hearted = toolbarKey ? heartByKey.get(toolbarKey) === true : false;
@@ -335,30 +390,78 @@
       const rawLikes = String(p.toolbar?.likeCountNotliked || '').trim()
         || String(p.toolbar?.likeCountLiked || '').trim()
         || '0';
-      const comment = {
+      const replyCount = String(p.toolbar?.replyCount || '').trim();
+      const author = String(p.author?.displayName || '').replace(/^@+/, '').trim();
+      const authorChannelId = p.author?.channelId || '';
+      const rawAvatar = p.author?.avatarThumbnailUrl || '';
+      out.push({
         id: cid,
         parent: parentId || null,
-        author: String(p.author?.displayName || '').replace(/^@+/, '').trim(),
-        authorChannelId: p.author?.channelId || '',
-        avatar: p.author?.avatarThumbnailUrl || '',
+        author,
+        authorChannelId,
+        avatar: rawAvatar,
         text: rawText,
         published,
         likes: rawLikes,
-        replyCount: String(p.toolbar?.replyCount || '').trim(),
-        seq: state.seq++,
-        ...(hearted ? { hearted: true } : {}),
-        ...(isCreator ? { isCreator: true } : {}),
-        ...(edited ? { edited: true } : {}),
-        ...(emotes ? { emotes } : {}),
-      };
-      const bytes = encoder.encode(JSON.stringify(comment)).byteLength + 1;
-      if (state.comments.size >= 50000 || state.commentBytes + bytes > MAX_COMMENT_BYTES) {
+        replyCount,
+        hearted,
+        isCreator,
+        edited,
+        emotes,
+      });
+    }
+    return out;
+  }
+
+  function harvestEntities(data, parentId, fromCapture) {
+    let added = 0;
+    const parsed = parseMutations(data, parentId, fromCapture);
+    for (const row of parsed) {
+      const cid = row.id;
+      if (state.comments.has(cid)) continue;
+      if (state.incremental) {
+        if (!parentId && state.knownTopIds?.has(cid)) continue;
+        if (parentId && state.knownAllIds?.has(cid)) continue;
+      }
+      const compact = { i: cid };
+      if (row.parent) compact.p = row.parent;
+      if (row.author) compact.a = row.author;
+      if (row.authorChannelId) compact.c = row.authorChannelId;
+      if (row.text) compact.t = row.text;
+      if (row.published) compact.d = row.published;
+      if (row.likes && row.likes !== '0') compact.l = row.likes;
+      if (row.replyCount && row.replyCount !== '0') compact.r = row.replyCount;
+      compact.s = state.seq++;
+      if (row.hearted) compact.h = 1;
+      if (row.isCreator) compact.k = 1;
+      if (row.edited) compact.e = 1;
+      if (row.emotes) compact.m = row.emotes;
+
+      let avatarBytes = 0;
+      const compAvatar = compactAvatarUrl(row.avatar);
+      if (compAvatar) {
+        if (row.authorChannelId) {
+          if (!Object.hasOwn(state.avatars, row.authorChannelId)) {
+            state.avatars[row.authorChannelId] = compAvatar;
+            state.pendingAvatars[row.authorChannelId] = compAvatar;
+            avatarBytes = row.authorChannelId.length + compAvatar.length + 6;
+          }
+        } else {
+          compact.v = compAvatar;
+        }
+      }
+
+      const bytes = encoder.encode(JSON.stringify(compact)).byteLength + 1 + avatarBytes;
+      if (state.comments.size >= state.maxComments || state.commentBytes + bytes > state.limitBytes) {
         state.limitReached = true;
         break;
       }
       state.commentBytes += bytes;
-      state.comments.set(cid, comment);
-      if (state.running && !state.incremental) state.pendingStreamBatch.push(comment);
+      state.comments.set(cid, compact);
+      state.collectedTotal++;
+      if (row.parent) state.collectedReplies++;
+      else state.collectedTops++;
+      if (state.running && !state.incremental) state.pendingStreamBatch.push(compact);
       added++;
     }
     return added;
@@ -468,6 +571,8 @@
     if (!force && !firstBatch && now - state.lastStreamFlush < 300) return;
     state.lastStreamFlush = now;
     const comments = state.pendingStreamBatch.splice(0);
+    const avatarsDelta = Object.keys(state.pendingAvatars).length ? { ...state.pendingAvatars } : null;
+    state.pendingAvatars = Object.create(null);
     state.streamedCount += comments.length;
     const meta = !state.streamedMetaSent ? metadataForExport() : null;
     if (meta) state.streamedMetaSent = true;
@@ -479,9 +584,10 @@
         metadata: meta,
         reportedCount: state.reported,
         phase: state.phase,
-        totalCount: state.comments.size,
+        totalCount: state.collectedTotal,
         pendingReplyParents: state.replyTokensByParent.size,
         completedReplyParents: hasCompleted ? completedParents : [],
+        ...(avatarsDelta ? { avatars: avatarsDelta } : {}),
         comments,
       },
     });
@@ -511,7 +617,7 @@
   function computeBudget(reported) {
     if (!reported || reported < 20) return 2000;
     const est = Math.ceil(reported / 20) * 4;
-    return Math.min(Math.max(est, 400), 25000);
+    return Math.min(Math.max(est, 400), MAX_CEILING);
   }
 
   // ---- sort switching ----
@@ -542,11 +648,19 @@
 
   function applySortSwitch(opts) {
     if (!opts || state.sortRequested) return;
-    const newest = opts.filter((o) => /new/i.test(o.title))[0];
-    if (!newest) return;
+    // When a section clearly exceeds the configured in-panel cap, default to Top comments
+    // so the cap captures highest-value comments unless the user explicitly prefers Newest.
+    const exceedsCap = !state.incremental && !state.directExport
+      && state.reported > 0 && state.oversizedThreshold > 0
+      && state.reported > state.oversizedThreshold;
+    const wantTop = exceedsCap && state.oversizedCollectSort !== 'newest';
+    const chosen = wantTop
+      ? (opts.find((o) => /top/i.test(o.title)) || opts[0])
+      : opts.find((o) => /new/i.test(o.title));
+    if (!chosen) return;
     state.sortRequested = true;
-    if (newest.selected) {
-      state.sortApplied = newest.title;
+    if (chosen.selected) {
+      state.sortApplied = chosen.title;
       state.sortConfirmed = true;
       return;
     }
@@ -556,12 +670,12 @@
       state.queuedKeys.delete(q.key);
     }
     state.queue = state.queue.filter((q) => q.parent);
-    const key = tokenKey(newest.endpoint, newest.token);
+    const key = tokenKey(chosen.endpoint, chosen.token);
     state.seenTokens.delete(key);
     state.queuedKeys.add(key);
-    state.switchedFromTop = true;
-    state.queue.unshift({ key: key, token: newest.token, parent: null, endpoint: newest.endpoint, isSort: true });
-    state.sortApplied = newest.title;
+    state.switchedFromTop = !wantTop;
+    state.queue.unshift({ key: key, token: chosen.token, parent: null, endpoint: chosen.endpoint, isSort: true });
+    state.sortApplied = chosen.title;
   }
 
   function extractHeaderCount(data) {
@@ -1204,11 +1318,7 @@
   }
 
   function counts() {
-    let tops = 0;
-    state.comments.forEach((c) => {
-      if (!c.parent) tops++;
-    });
-    return { top: tops, replies: state.comments.size - tops, total: state.comments.size };
+    return { top: state.collectedTops, replies: state.collectedReplies, total: state.collectedTotal };
   }
 
   function summary() {
@@ -1218,9 +1328,9 @@
 
   function progressPercent() {
     if (!state.reported) return 0;
-    const pct = Math.round((state.comments.size / state.reported) * 100);
+    const pct = Math.round((state.collectedTotal / state.reported) * 100);
     if (state.running) return Math.max(0, Math.min(99, pct));
-    return state.comments.size ? Math.min(100, Math.max(1, pct)) : 0;
+    return state.collectedTotal ? Math.min(100, Math.max(1, pct)) : 0;
   }
 
   // ------------------------------------------------------------------ metadata
@@ -1671,7 +1781,7 @@
         phase: state.phase,
         ratio: progressPercent(),
         requests: state.requests,
-        count: state.comments.size,
+        count: state.collectedTotal,
         reported: state.reported,
         status: state.result.status,
         reason: state.result.reason,
@@ -1680,38 +1790,411 @@
     });
   }
 
+  function handoffFinalizedChunks() {
+    const transferId = crypto.randomUUID();
+    const totalComments = state.comments.size;
+    const totalChunks = Math.ceil(totalComments / FINALIZE_CHUNK_SIZE);
+    let chunkIndex = 0;
+    let slice = [];
+    for (const compact of state.comments.values()) {
+      slice.push(compact);
+      if (slice.length >= FINALIZE_CHUNK_SIZE) {
+        send({
+          event: 'finalize-chunk',
+          key: collectionSource,
+          transferId,
+          index: chunkIndex++,
+          totalChunks,
+          comments: slice,
+        });
+        slice = [];
+      }
+    }
+    if (slice.length) {
+      send({
+        event: 'finalize-chunk',
+        key: collectionSource,
+        transferId,
+        index: chunkIndex++,
+        totalChunks,
+        comments: slice,
+      });
+    }
+    const avatarEntries = Object.entries(state.avatars);
+    const avatarBatchSize = 10000;
+    for (let i = 0; i < avatarEntries.length; i += avatarBatchSize) {
+      send({
+        event: 'finalize-avatars',
+        key: collectionSource,
+        transferId,
+        avatars: Object.fromEntries(avatarEntries.slice(i, i + avatarBatchSize)),
+      });
+    }
+    const meta = {
+      source: canonicalSource(),
+      metadata: metadataForExport(),
+      exportedAt: new Date().toISOString(),
+      startedAt: state.startedAt?.toISOString() || null,
+      reportedCount: state.reported,
+      ...(state.updatedReplyCounts && Object.keys(state.updatedReplyCounts).length
+        ? { updatedReplyCounts: state.updatedReplyCounts } : {}),
+      collection: collectionReport(),
+      stats: { requests: state.requests, attempts: state.attempts, sort: state.sortConfirmed ? state.sortApplied : '', errors: [...state.errors] },
+      totalComments,
+      totalChunks: chunkIndex,
+    };
+    // Immediately free all retained comment and avatar structures in the YouTube page MAIN world.
+    clearRetainedComments();
+    return { transferId, meta };
+  }
+
+  // Decoupled streaming direct-export: ignores the in-panel byte/count cap, never retains
+  // comments in state.comments, and streams each ~20-thread page + its replies straight out.
+  async function runDirectExport(exportId) {
+    syncCollectionSource();
+    if (activeDirectExport) throw new Error('A direct export is already running.');
+    const key = collectionSource;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const job = { controller, key, exportId };
+    activeDirectExport = job;
+    const deadline = setTimeout(() => controller.abort(new Error('time limit reached')), DEADLINE_MINUTES * 60000);
+
+    const seenIds = new Set();
+    const seenTokens = new Set();
+    const queuedKeys = new Set();
+    const topQueue = [];
+    const errors = [];
+    let requests = 0;
+    let attempts = 0;
+    let tops = 0;
+    let replies = 0;
+    let reported = readReportedCount();
+    let sortRequested = false;
+    let sortApplied = '';
+    let sortConfirmed = false;
+    let switchedFromTop = false;
+    let rateLimitedUntil = 0;
+    let lastProgAt = 0;
+    const startedAt = new Date().toISOString();
+
+    const enqueueTop = (tok, ep, isSort = false) => {
+      if (!tok) return;
+      const endpoint = ep || defaultEndpoint();
+      const k = tokenKey(endpoint, tok);
+      if (seenTokens.has(k) || queuedKeys.has(k)) return;
+      queuedKeys.add(k);
+      const item = { key: k, token: tok, endpoint, isSort };
+      if (isSort) topQueue.unshift(item);
+      else topQueue.push(item);
+    };
+
+    const fetchRetry = async (cfg, tok, ep) => {
+      for (let attempt = 1; ; attempt++) {
+        signal.throwIfAborted();
+        const waitMs = rateLimitedUntil - Date.now();
+        if (waitMs > 0) await sleep(Math.min(waitMs, 5000), signal);
+        if (attempts >= MAX_CEILING) throw new Error('request budget reached');
+        attempts++;
+        const reqCtrl = new AbortController();
+        const cancel = () => reqCtrl.abort(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        const timeout = setTimeout(() => reqCtrl.abort(new Error('page request timed out')), PAGE_TIMEOUT_MS);
+        try {
+          const data = await fetchPage(cfg, tok, ep, reqCtrl.signal);
+          reqCtrl.signal.throwIfAborted();
+          requests++;
+          return data;
+        } catch (failure) {
+          signal.throwIfAborted();
+          const err = reqCtrl.signal.aborted ? reqCtrl.signal.reason : failure;
+          if (err.status === 429) rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + 2500 * attempt);
+          const retryable = !err.status || err.status === 408 || err.status === 429 || err.status >= 500;
+          if (!retryable || attempt >= MAX_PAGE_ATTEMPTS) throw err;
+          errors.push('Retry ' + attempt + ' on /' + ep + ': ' + err.message);
+        } finally {
+          clearTimeout(timeout);
+          signal.removeEventListener('abort', cancel);
+        }
+        await sleep(Math.min(8000, 400 * 2 ** (attempt - 1) + Math.floor(Math.random() * 180)), signal);
+      }
+    };
+
+    const emitDirectProgress = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastProgAt < 300) return;
+      lastProgAt = now;
+      const total = tops + replies;
+      const ratio = reported > 0 ? Math.min(99, Math.max(0, Math.round((total / reported) * 100))) : 0;
+      send({ event: 'direct-export-progress', key, exportId, ratio, count: total, reported });
+    };
+
+    const pickNewestSort = (data, ep) => {
+      if (sortRequested) return;
+      const opts = detectSort(data, ep);
+      if (!opts) return;
+      const newest = opts.find((o) => /new/i.test(o.title));
+      if (!newest) return;
+      sortRequested = true;
+      if (newest.selected) {
+        sortApplied = newest.title;
+        sortConfirmed = true;
+        return;
+      }
+      for (const q of topQueue) {
+        seenTokens.add(q.key);
+        queuedKeys.delete(q.key);
+      }
+      topQueue.length = 0;
+      const k = tokenKey(newest.endpoint, newest.token);
+      seenTokens.delete(k);
+      switchedFromTop = true;
+      enqueueTop(newest.token, newest.endpoint, true);
+      sortApplied = newest.title;
+    };
+
+    const drainRepliesForBatch = async (cfg, replyJobs) => {
+      const byParent = new Map();
+      if (!replyJobs.length) return byParent;
+      const localQueue = [...replyJobs];
+      const localSeen = new Set();
+      const worker = async (idx) => {
+        while (localQueue.length) {
+          signal.throwIfAborted();
+          if (sourceKey() !== key) return;
+          if (idx >= 2 && Date.now() < rateLimitedUntil) {
+            await sleep(600, signal);
+            continue;
+          }
+          const jobItem = localQueue.shift();
+          if (!jobItem) return;
+          const rk = tokenKey(jobItem.endpoint, jobItem.token);
+          if (localSeen.has(rk)) continue;
+          localSeen.add(rk);
+          try {
+            const data = await fetchRetry(cfg, jobItem.token, jobItem.endpoint);
+            if (sourceKey() !== key) return;
+            const parsed = parseMutations(data, jobItem.parent, false);
+            for (const r of parsed) {
+              if (seenIds.has(r.id)) continue;
+              seenIds.add(r.id);
+              replies++;
+              if (!byParent.has(jobItem.parent)) byParent.set(jobItem.parent, []);
+              byParent.get(jobItem.parent).push({
+                id: r.id, parent: jobItem.parent, author: r.author, authorChannelId: r.authorChannelId,
+                text: r.text, published: r.published, likes: r.likes, replyCount: r.replyCount,
+                ...(r.hearted ? { hearted: true } : {}),
+                ...(r.isCreator ? { isCreator: true } : {}),
+                ...(r.edited ? { edited: true } : {}),
+                ...(r.emotes ? { emotes: r.emotes } : {}),
+              });
+            }
+            const items = continuationItems(data);
+            for (const nextTok of collectTokens(items, jobItem.parent, jobItem.endpoint)) {
+              const nk = tokenKey(nextTok.endpoint, nextTok.token);
+              if (!localSeen.has(nk)) localQueue.push({ token: nextTok.token, parent: jobItem.parent, endpoint: nextTok.endpoint });
+            }
+            // Sweep fallback nested continuation tokens inside reply pages.
+            (function sweep(node, depth) {
+              if (!node || typeof node !== 'object' || depth > 50) return;
+              const epObj = node.continuationEndpoint || node.buttonRenderer?.command || node;
+              const cont = epObj.continuationCommand;
+              if (cont && typeof cont.token === 'string') {
+                const ep = endpointOf(epObj, jobItem.endpoint);
+                const nk = tokenKey(ep, cont.token);
+                if (!localSeen.has(nk)) localQueue.push({ token: cont.token, parent: jobItem.parent, endpoint: ep });
+              }
+              for (const fk in node) {
+                if (fk !== 'continuationEndpoint' && fk !== 'continuationCommand') sweep(node[fk], depth + 1);
+              }
+            })(data, 0);
+          } catch (err) {
+            if (signal.aborted || err?.message === 'request budget reached') throw err;
+            errors.push('Reply thread skipped: ' + (err?.message || err));
+          }
+          if (localQueue.length) await paceDelay(40, signal);
+        }
+      };
+      const count = Math.min(REPLY_CONCURRENCY, Math.max(1, localQueue.length));
+      await Promise.all(Array.from({ length: count }, (_, idx) => worker(idx)));
+      return byParent;
+    };
+
+    try {
+      const cfg = getConfig();
+      if (!cfg) throw new Error('could not read ytcfg — reload the page');
+      const initial = findInitialSeedTokens();
+      for (const tok of initial.tokens) if (!tok.parent) enqueueTop(tok.token, tok.endpoint);
+      if (!topQueue.length && savedSeedToken) enqueueTop(savedSeedToken.token, savedSeedToken.endpoint);
+      if (!topQueue.length && key.startsWith('video:')) {
+        const freshData = await youtubePost(cfg, 'next', { videoId: key.slice(6) }, signal);
+        const headerCount = extractHeaderCount(freshData);
+        if (headerCount > 0) reported = headerCount;
+        for (const tok of extractCommentTokensFromData(freshData, 'next')) if (!tok.parent) enqueueTop(tok.token, tok.endpoint);
+        pickNewestSort(freshData, 'next');
+      } else if (!topQueue.length && key.startsWith('post:')) {
+        const browseEp = findPostBrowseEndpoint();
+        if (browseEp) {
+          const freshData = await youtubePost(cfg, 'browse', browseEp, signal);
+          const headerCount = extractHeaderCount(freshData);
+          if (headerCount > 0) reported = headerCount;
+          for (const tok of extractCommentTokensFromData(freshData, 'browse')) if (!tok.parent) enqueueTop(tok.token, tok.endpoint);
+          pickNewestSort(freshData, 'browse');
+        }
+      }
+      if (!topQueue.length) throw new Error('No comment tokens found to export.');
+
+      send({
+        event: 'direct-export-meta',
+        key,
+        exportId,
+        meta: {
+          source: canonicalSource(),
+          metadata: metadataForExport(),
+          startedAt,
+          exportedAt: new Date().toISOString(),
+          reportedCount: reported,
+        },
+      });
+
+      let idle = 0;
+      let stopReason = '';
+      while (topQueue.length) {
+        signal.throwIfAborted();
+        if (sourceKey() !== key) throw new Error('YouTube source changed.');
+        const pageJob = topQueue.shift();
+        seenTokens.add(pageJob.key);
+        queuedKeys.delete(pageJob.key);
+        const alreadySwitched = switchedFromTop;
+        const data = await fetchRetry(cfg, pageJob.token, pageJob.endpoint);
+        if (sourceKey() !== key) throw new Error('YouTube source changed.');
+        const headerCount = extractHeaderCount(data);
+        if (headerCount > 0) reported = headerCount;
+        if (!sortRequested) pickNewestSort(data, pageJob.endpoint);
+        if (pageJob.isSort) sortConfirmed = true;
+        const items = continuationItems(data);
+        const previousSort = !pageJob.isSort && !alreadySwitched && switchedFromTop;
+        const parsedTops = parseMutations(data, null, previousSort);
+        const pageTops = [];
+        for (const t of parsedTops) {
+          if (seenIds.has(t.id)) continue;
+          seenIds.add(t.id);
+          tops++;
+          pageTops.push({
+            id: t.id, parent: null, author: t.author, authorChannelId: t.authorChannelId,
+            text: t.text, published: t.published, likes: t.likes, replyCount: t.replyCount,
+            ...(t.hearted ? { hearted: true } : {}),
+            ...(t.isCreator ? { isCreator: true } : {}),
+            ...(t.edited ? { edited: true } : {}),
+            ...(t.emotes ? { emotes: t.emotes } : {}),
+          });
+        }
+        const replyJobs = [];
+        for (const tok of collectTokens(items, null, pageJob.endpoint)) {
+          if (tok.parent) {
+            replyJobs.push({ token: tok.token, parent: tok.parent, endpoint: tok.endpoint });
+          } else if (!(previousSort && switchedFromTop)) {
+            enqueueTop(tok.token, tok.endpoint);
+          }
+        }
+        const repliesByParent = await drainRepliesForBatch(cfg, replyJobs);
+        if (pageTops.length || repliesByParent.size) {
+          const threads = [];
+          const matchedParents = new Set();
+          for (const top of pageTops) {
+            matchedParents.add(top.id);
+            threads.push({ top, replies: repliesByParent.get(top.id) || [] });
+          }
+          for (const [pid, orphanReplies] of repliesByParent.entries()) {
+            if (!matchedParents.has(pid) && orphanReplies.length) {
+              threads.push({ top: null, replies: orphanReplies });
+            }
+          }
+          send({ event: 'direct-export-batch', key, exportId, threads });
+          idle = 0;
+        } else {
+          idle = switchedFromTop ? 0 : idle + 1;
+          if (idle > 25 && topQueue.length) {
+            stopReason = 'no new comments in 26 consecutive pages';
+            break;
+          }
+        }
+        emitDirectProgress();
+        if (topQueue.length) await paceDelay(DELAY_MS, signal);
+      }
+      emitDirectProgress(true);
+      return {
+        status: stopReason ? 'partial' : 'complete',
+        reason: stopReason || 'continuations exhausted',
+        tops,
+        replies,
+        requests,
+        attempts,
+        sort: sortConfirmed ? sortApplied : '',
+        errors: errors.slice(0, 20),
+        reportedCount: reported,
+      };
+    } finally {
+      clearTimeout(deadline);
+      seenIds.clear();
+      seenTokens.clear();
+      queuedKeys.clear();
+      topQueue.length = 0;
+      if (activeDirectExport === job) activeDirectExport = null;
+    }
+  }
+
   async function handle(message) {
     syncCollectionSource();
     if (message.key !== collectionSource || !/^(video|post):/.test(collectionSource)) throw new Error('YouTube source changed.');
-    if (message.action === 'stop') return stopCollection();
+    if (message.action === 'stop') {
+      activeDirectExport?.controller.abort(new Error('stopped'));
+      return stopCollection();
+    }
     if (message.action === 'check-count') return checkReportedCount();
     if (message.action === 'prioritize-replies') return prioritizeReplies(message.commentId);
+    if (message.action === 'direct-export') {
+      return runDirectExport(String(message.exportId || crypto.randomUUID()));
+    }
     if (message.action === 'collect') {
       const incremental = message.refresh === true && Array.isArray(message.knownIds) && message.knownIds.length > 0;
-      if ((message.fresh === true || incremental) && !activeCollection) {
-        Object.assign(state, createCollectionState());
-        if (incremental) {
-          state.incremental = true;
-          state.knownTopIds = new Set(message.knownIds.filter((id) => typeof id === 'string').slice(0, 50000));
-          const allIds = Array.isArray(message.knownAllIds) ? message.knownAllIds : message.knownIds;
-          state.knownAllIds = new Set(allIds.filter((id) => typeof id === 'string').slice(0, 50000));
-          state.knownReplyCounts = new Map();
-          if (message.knownReplyCounts && typeof message.knownReplyCounts === 'object') {
-            for (const [id, count] of Object.entries(message.knownReplyCounts)) {
-              const n = Math.floor(Number(count));
-              if (Number.isFinite(n) && n > 0) state.knownReplyCounts.set(id, n);
+      const limitMB = normalizeLimitMB(message.commentSizeLimitMB);
+      const oversizedCollectSort = message.oversizedCollectSort === 'newest' ? 'newest' : 'top';
+      if (!activeCollection) {
+        if (message.fresh === true || incremental || state.comments.size === 0) {
+          Object.assign(state, createCollectionState({ limitMB, oversizedCollectSort }));
+          if (incremental) {
+            const maxIds = state.maxComments;
+            state.incremental = true;
+            state.knownTopIds = new Set(message.knownIds.filter((id) => typeof id === 'string').slice(0, maxIds));
+            const allIds = Array.isArray(message.knownAllIds) ? message.knownAllIds : message.knownIds;
+            state.knownAllIds = new Set(allIds.filter((id) => typeof id === 'string').slice(0, maxIds));
+            state.knownReplyCounts = new Map();
+            if (message.knownReplyCounts && typeof message.knownReplyCounts === 'object') {
+              for (const [id, count] of Object.entries(message.knownReplyCounts)) {
+                const n = Math.floor(Number(count));
+                if (Number.isFinite(n) && n > 0) state.knownReplyCounts.set(id, n);
+              }
             }
+            const baseline = Math.floor(Number(message.baselineCount));
+            state.baselineCount = Number.isFinite(baseline) && baseline > 0 ? baseline : state.knownAllIds.size;
+            state.updatedReplyCounts = Object.create(null);
           }
-          const baseline = Math.floor(Number(message.baselineCount));
-          state.baselineCount = Number.isFinite(baseline) && baseline > 0 ? baseline : state.knownAllIds.size;
-          state.updatedReplyCounts = Object.create(null);
+          resetMetadata();
+        } else {
+          state.limitMB = limitMB;
+          state.limitBytes = limitMB * 1024 * 1024;
+          state.maxComments = limitMB * 5000;
+          state.oversizedThreshold = Math.min(state.maxComments, Math.floor(state.limitBytes / 320));
+          state.oversizedCollectSort = oversizedCollectSort;
         }
-        resetMetadata();
       }
       const result = await run(message.background === true);
       if (message.key !== sourceKey()) throw new Error('YouTube source changed.');
       const hasExport = (state.comments.size > 0 || state.incremental) && result?.status !== 'stopped';
-      return { result, incremental: state.incremental, snapshot: hasExport ? exportData() : null };
+      if (!hasExport) return { result, incremental: state.incremental, transferId: '', meta: null };
+      const { transferId, meta } = handoffFinalizedChunks();
+      return { result, incremental: state.incremental, transferId, meta };
     }
     if (message.action === 'transcript') {
       transcriptController?.abort();
