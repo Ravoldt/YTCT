@@ -987,7 +987,45 @@ function mergePlainObject(target, source) {
   return out;
 }
 
-function makeStreamReader() {
+function extractUrlsFromText(text) {
+  const urls = new Set();
+  if (typeof text !== 'string' || !text) return urls;
+  for (const match of text.matchAll(/https?:\/\/[^\s<>()[\]"']+/gi)) {
+    const cleaned = match[0].replace(/[.,;:!?]+$/, '');
+    try { urls.add(new URL(cleaned).href); } catch {}
+  }
+  return urls;
+}
+
+function extractInlineExternalSources(text, { includeBareUrls = false, ignoreUrls = null } = {}) {
+  if (typeof text !== 'string' || !text) return [];
+  const extracted = [];
+  const seen = new Set();
+  const push = (rawUrl, rawTitle = '') => {
+    const cleaned = String(rawUrl || '').trim().replace(/[.,;:!?]+$/, '');
+    try {
+      const u = new URL(cleaned);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+      if (/(?:^|\.)(?:youtube\.com|youtu\.be)$/i.test(u.hostname)) return;
+      if (ignoreUrls?.has(u.href) || seen.has(u.href)) return;
+      seen.add(u.href);
+      extracted.push({ url: u.href, title: String(rawTitle || '').trim() });
+    } catch {}
+  };
+  for (const match of text.matchAll(/\[([^\]\r\n]{1,120})\]\((https?:\/\/[^\s<>()]+)\)/gi)) {
+    push(match[2], match[1]);
+  }
+  if (includeBareUrls) {
+    for (const match of text.matchAll(/(?<![(\["'])(https?:\/\/[^\s<>()[\]"']+)/gi)) {
+      push(match[1], '');
+    }
+  }
+  return extracted;
+}
+
+function makeStreamReader(options = {}) {
+  const allowWebSearch = options?.allowWebSearch === true;
+  const promptUrls = options?.promptUrls instanceof Set ? options.promptUrls : null;
   let content = '';
   let thinkingText = '';
   let thought = false;
@@ -1073,7 +1111,15 @@ function makeStreamReader() {
           pushSource(web?.uri || web?.url, web?.title || '');
         }
       }
-      if (toolQueries.length || toolSources.length) { webSearchUsed = true; toolNames.push('google_search'); }
+      const hasGroundingSignals = !!(
+        toolQueries.length
+        || toolSources.length
+        || gm.searchEntryPoint
+        || gm.search_entry_point
+        || (Array.isArray(gm.groundingSupports) && gm.groundingSupports.length)
+        || (Array.isArray(gm.grounding_supports) && gm.grounding_supports.length)
+      );
+      if (hasGroundingSignals) { webSearchUsed = true; toolNames.push('google_search'); }
     }
     for (const ucm of [
       data?.urlContextMetadata, data?.url_context_metadata,
@@ -1177,6 +1223,7 @@ function makeStreamReader() {
       const cachedTok = Math.floor(Number(um.cachedContentTokenCount) || 0);
       const outTok = candTok + thoughtTok;
       const totalTok = Math.floor(Number(um.totalTokenCount) || 0) || (promptTok + outTok);
+      const toolPromptTok = Math.floor(Number(um.toolUsePromptTokenCount) || 0);
       const mappedUsage = {
         prompt_tokens: promptTok,
         completion_tokens: outTok,
@@ -1184,8 +1231,12 @@ function makeStreamReader() {
         total_tokens: totalTok,
         ...(cachedTok > 0 ? { prompt_tokens_details: { cached_tokens: cachedTok } } : {}),
         ...(thoughtTok > 0 ? { completion_tokens_details: { reasoning_tokens: thoughtTok } } : {}),
-        ...(Number(um.toolUsePromptTokenCount) > 0 ? { tool_use_prompt_tokens: Math.floor(Number(um.toolUsePromptTokenCount)) } : {}),
+        ...(toolPromptTok > 0 ? { tool_use_prompt_tokens: toolPromptTok } : {}),
       };
+      if (toolPromptTok > 0) {
+        webSearchUsed = true;
+        toolNames.push('google_search');
+      }
       usage = usageFor(mappedUsage) || usage;
       rawUsage = mergePlainObject(rawUsage, mappedUsage);
     }
@@ -1263,28 +1314,32 @@ function makeStreamReader() {
     get model() { return model; },
     get serviceTier() { return serviceTier; },
     get toolsInfo() {
+      let used = webSearchUsed;
       let sources = toolSources;
-      if (webSearchUsed && !sources.length && content) {
-        // Fallback when a search-enabled model cites external URLs inline in Markdown without emitting annotations/sources.
-        const extracted = [];
-        for (const match of content.matchAll(/\[([^\]\r\n]{1,120})\]\((https:\/\/[^\s<>()]+)\)/g)) {
-          try {
-            const u = new URL(match[2]);
-            if (/(?:^|\.)(?:youtube\.com|youtu\.be)$/i.test(u.hostname)) continue;
-            extracted.push({ url: u.href, title: match[1].trim() });
-          } catch {}
-        }
+      let tools = toolNames;
+      if (used && !sources.length && content) {
+        // Fallback when search metadata/tokens confirm search ran, without returning source chunks.
+        const extracted = extractInlineExternalSources(content, { includeBareUrls: true });
         if (extracted.length) sources = extracted;
+      } else if (!used && allowWebSearch && !sources.length && content) {
+        // Fallback when a model with web search enabled drops both groundingMetadata and tool token counts
+        // (e.g. Gemini 3.x streams) yet cites new external Markdown links not present in the prompt.
+        const extracted = extractInlineExternalSources(content, { includeBareUrls: false, ignoreUrls: promptUrls });
+        if (extracted.length) {
+          sources = extracted;
+          used = true;
+          tools = [...toolNames, 'web_search'];
+        }
       }
-      return { webSearchUsed, queries: toolQueries, sources, tools: toolNames };
+      return { webSearchUsed: used, queries: toolQueries, sources, tools };
     },
     get finish() { return finish; },
     get done() { return done; },
   };
 }
 
-async function readStream(response, signal, onUpdate) {
-  const reader = makeStreamReader();
+async function readStream(response, signal, onUpdate, readerOptions = {}) {
+  const reader = makeStreamReader(readerOptions);
   const contentType = response.headers.get('content-type') || '';
   response = boundedResponse(response);
   if (/application\/json/i.test(contentType) && !/event-stream/i.test(contentType)) {
@@ -1340,8 +1395,16 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
   let firstTokenAt = 0;
   let firstContentAt = 0;
   try {
+    const effectiveAllowWebSearch = typeof allowWebSearch === 'boolean' ? allowWebSearch : !!profile?.allowWebSearch;
+    let promptUrls = null;
+    if (effectiveAllowWebSearch) {
+      promptUrls = new Set();
+      for (const msg of messages || []) {
+        for (const u of extractUrlsFromText(msg?.content)) promptUrls.add(u);
+      }
+    }
     const response = await requestChat(profile, key, messages, thinking, signal, {
-      allowWebSearch, maxOutputTokens, contextWindow,
+      allowWebSearch: effectiveAllowWebSearch, maxOutputTokens, contextWindow,
     });
     let last = 0;
     const reader = await readStream(response, signal, (state) => {
@@ -1356,7 +1419,7 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
         thinkingText: state.thinkingText,
         usage: state.usage,
       });
-    });
+    }, { allowWebSearch: effectiveAllowWebSearch, promptUrls });
     signal.throwIfAborted();
     if (!reader.done && !reader.finish) throw new Error('The provider stream ended before the model finished. Try again.');
     if (!reader.content.trim() && !reader.thinking) {
