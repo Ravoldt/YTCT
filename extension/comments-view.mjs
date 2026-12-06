@@ -93,22 +93,130 @@ export function computeSteppedAutoScrollPlan({
   };
 }
 
-function readTranslateY(element) {
-  if (!element || typeof getComputedStyle !== 'function') return 0;
-  try {
-    const transform = getComputedStyle(element).transform;
-    if (!transform || transform === 'none') return 0;
-    if (typeof DOMMatrixReadOnly === 'function') {
-      const m = new DOMMatrixReadOnly(transform);
-      return Number.isFinite(m.m42) ? m.m42 : 0;
+export function cubicBezierEase(progress, x1 = 0.4, y1 = 0, x2 = 0.2, y2 = 1) {
+  if (progress <= 0) return 0;
+  if (progress >= 1) return 1;
+  const sampleX = (t) => ((3 * (1 - t) * (1 - t) * x1 + 3 * (1 - t) * t * x2) * t) + t * t * t;
+  const sampleY = (t) => ((3 * (1 - t) * (1 - t) * y1 + 3 * (1 - t) * t * y2) * t) + t * t * t;
+  let lo = 0;
+  let hi = 1;
+  let t = progress;
+  for (let i = 0; i < 14; i++) {
+    const x = sampleX(t);
+    if (Math.abs(x - progress) < 1e-5) break;
+    if (x < progress) lo = t;
+    else hi = t;
+    t = (lo + hi) * 0.5;
+  }
+  return sampleY(t);
+}
+
+export function countWords(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+function collectTextNodes(root, out = []) {
+  if (!root) return out;
+  const children = root.childNodes || root.children || [];
+  for (const child of children) {
+    if (!child) continue;
+    if (child.nodeType === 3 || (typeof child.nodeValue === 'string' && !child.tagName)) {
+      if (child.nodeValue) out.push(child);
+    } else if (child.childNodes?.length || child.children?.length) {
+      collectTextNodes(child, out);
     }
-    const m2d = /^matrix\(([^)]+)\)$/.exec(transform);
-    if (m2d) {
-      const parts = m2d[1].split(',').map(Number);
-      return Number.isFinite(parts[5]) ? parts[5] : 0;
+  }
+  return out;
+}
+
+// Counts exact visible words inside a clamped (-webkit-line-clamp) or viewport-bounded element
+// by binary-searching word ranges against clip bounds in O(log W) range measurements.
+export function countVisibleWordsInElement(element, {
+  clipTop = -Infinity,
+  clipBottom = Infinity,
+  fallbackText = '',
+  measureWordRect = null,
+} = {}) {
+  const raw = fallbackText || element?.textContent || '';
+  const fallbackCount = countWords(raw);
+  if (!element || !Number.isFinite(clipBottom)) return fallbackCount;
+  const canMeasureRange = typeof measureWordRect === 'function'
+    || (typeof document !== 'undefined' && typeof document.createRange === 'function');
+  if (!canMeasureRange) return fallbackCount;
+
+  const textNodes = collectTextNodes(element);
+  const words = [];
+  for (const node of textNodes) {
+    const str = String(node.nodeValue || '');
+    const re = /\S+/g;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      words.push({ node, start: m.index, end: m.index + m[0].length, text: m[0] });
     }
-  } catch {}
-  return 0;
+  }
+  if (!words.length) return fallbackCount;
+
+  const range = typeof measureWordRect === 'function' ? null : document.createRange();
+  const rectOf = (idx) => {
+    const w = words[idx];
+    if (typeof measureWordRect === 'function') return measureWordRect(w, idx);
+    try {
+      range.setStart(w.node, w.start);
+      range.setEnd(w.node, w.end);
+      const rects = range.getClientRects?.();
+      if (rects && rects.length) return rects[0];
+      return range.getBoundingClientRect();
+    } catch {
+      return null;
+    }
+  };
+  const midYOf = (idx) => {
+    const r = rectOf(idx);
+    if (!r || (r.height <= 0 && r.width <= 0)) return NaN;
+    return r.top + r.height * 0.5;
+  };
+
+  if (!Number.isFinite(midYOf(0))) return fallbackCount;
+
+  let firstIdx = 0;
+  if (Number.isFinite(clipTop)) {
+    let lo = 0;
+    let hi = words.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const y = midYOf(mid);
+      if (Number.isFinite(y) && y < clipTop) lo = mid + 1;
+      else hi = mid;
+    }
+    firstIdx = lo;
+  }
+
+  let lo = firstIdx;
+  let hi = words.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const y = midYOf(mid);
+    if (Number.isFinite(y) && y <= clipBottom) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.max(0, lo - firstIdx);
+}
+
+export function computeExpandedCommentPauseMs({
+  newlyRevealedWords = 0,
+  wpm = 200,
+  durationMs = 500,
+  minPauseMs = 1500,
+  maxPauseMs = 90000,
+} = {}) {
+  const speedWpm = Math.max(60, Math.min(600, Number(wpm) || 200));
+  const animMs = Math.max(100, Math.min(2000, Number(durationMs) || 500));
+  const words = Math.max(0, Number(newlyRevealedWords) || 0);
+  if (words <= 0) return minPauseMs;
+  const idealMs = (words / speedWpm) * 60000 - animMs;
+  return Math.round(Math.max(minPauseMs, Math.min(maxPauseMs, idealMs)));
 }
 
 function escapeRegExp(text) {
@@ -325,8 +433,8 @@ function exceedsClampLines(node) {
 }
 
 export class CommentsView {
-  constructor({ list, inner = null, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null, onFollowChange = null }) {
-    Object.assign(this, { list, inner: inner || list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies, onFollowChange });
+  constructor({ list, inner = null, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null, onFollowChange = null, onReadMoreToggle = null }) {
+    Object.assign(this, { list, inner: inner || list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies, onFollowChange, onReadMoreToggle });
     this.settings = YTCT.settingsDefaults;
     this.lastWidth = 0;
     this.resizeFrame = 0;
@@ -545,52 +653,104 @@ export class CommentsView {
     const max = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
     const clamped = Math.max(0, Math.min(max, next));
     if (Math.abs(clamped - this.list.scrollTop) < 1) return;
-    const beforeTop = this.list.scrollTop;
-    if (lookAhead) this.cancelAutoScrollAnimation();
     const animDuration = Math.max(100, Math.min(2000, Number(this.settings?.autoScrollDurationMs) || 500));
-    this.holdScroll(lookAhead ? animDuration + 250 : 500);
-    this.list.scrollTop = clamped;
-    const actualDelta = this.list.scrollTop - beforeTop;
-    this.expectedScrollTop = this.list.scrollTop;
-    if (lookAhead && Math.abs(actualDelta) >= 1 && typeof this.inner?.animate === 'function') {
-      const cap = Math.max(240, this.list.clientHeight || 400);
-      const visualDelta = Math.sign(actualDelta) * Math.min(Math.abs(actualDelta), cap);
-      const anim = this.inner.animate(
-        [
-          { transform: `translateY(${visualDelta}px)` },
-          { transform: 'translateY(0px)' },
-        ],
-        {
-          duration: animDuration,
-          easing: AUTO_SCROLL_EASING,
-          fill: 'both',
-        },
-      );
-      this.activeScrollAnim = anim;
-      anim.finished.then(() => {
-        if (this.activeScrollAnim === anim) {
-          this.activeScrollAnim = null;
-          try { anim.cancel(); } catch {}
-        }
-      }, () => {
-        if (this.activeScrollAnim === anim) this.activeScrollAnim = null;
-      });
+    if (lookAhead) {
+      this.animateScrollTopTo(clamped, animDuration);
+      return;
     }
+    this.cancelAutoScrollAnimation();
+    this.holdScroll(500);
+    this.list.scrollTop = clamped;
+    this.expectedScrollTop = this.list.scrollTop;
+  }
+
+  // Smoothly eases scrollTop via requestAnimationFrame using cubic-bezier(0.40, 0.00, 0.20, 1.00)
+  // without promoting #comments-inner to a GPU transform layer (which corrupts hit-testing on tall
+  // lists and causes pointerdown cancellation jumps that drop Read more clicks).
+  animateScrollTopTo(targetTop, durationMs = 500) {
+    this.cancelAutoScrollAnimation();
+    const max = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+    const startTop = this.list.scrollTop;
+    const endTop = Math.max(0, Math.min(max, targetTop));
+    const delta = endTop - startTop;
+    if (Math.abs(delta) < 1) {
+      return Promise.resolve({ cancelled: false, deltaY: 0 });
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      this.holdScroll(500);
+      this.list.scrollTop = endTop;
+      this.expectedScrollTop = this.list.scrollTop;
+      return Promise.resolve({ cancelled: false, deltaY: this.list.scrollTop - startTop });
+    }
+    const animDuration = Math.max(100, Math.min(2000, Number(durationMs) || 500));
+    this.holdScroll(animDuration + 250);
+    return new Promise((resolve) => {
+      const startTime = performance.now();
+      let settled = false;
+      const anim = {
+        rafId: 0,
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          if (anim.rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(anim.rafId);
+          anim.rafId = 0;
+          if (this.activeScrollAnim === anim) this.activeScrollAnim = null;
+          resolve({ cancelled: true, deltaY: this.list.scrollTop - startTop });
+        },
+      };
+      this.activeScrollAnim = anim;
+      const step = (now) => {
+        if (settled || this.activeScrollAnim !== anim) return;
+        const elapsed = Math.max(0, now - startTime);
+        const progress = Math.min(1, elapsed / animDuration);
+        const eased = cubicBezierEase(progress, 0.4, 0, 0.2, 1);
+        const liveMax = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+        const nextTop = Math.max(0, Math.min(liveMax, startTop + delta * eased));
+        this.holdScroll(250);
+        this.list.scrollTop = nextTop;
+        this.expectedScrollTop = this.list.scrollTop;
+        if (progress >= 1) {
+          settled = true;
+          anim.rafId = 0;
+          if (this.activeScrollAnim === anim) this.activeScrollAnim = null;
+          resolve({ cancelled: false, deltaY: this.list.scrollTop - startTop });
+          return;
+        }
+        anim.rafId = requestAnimationFrame(step);
+      };
+      anim.rafId = requestAnimationFrame(step);
+    });
   }
 
   cancelAutoScrollAnimation() {
     const anim = this.activeScrollAnim;
     if (!anim) return;
     this.activeScrollAnim = null;
-    // Freeze the scroll position at the exact interrupted frame so cancellation never snaps.
-    const remY = readTranslateY(this.inner);
-    if (Math.abs(remY) > 0.5) {
-      this.holdScroll();
-      const max = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
-      this.list.scrollTop = Math.max(0, Math.min(max, this.list.scrollTop - remY));
-      this.expectedScrollTop = this.list.scrollTop;
-    }
     try { anim.cancel(); } catch {}
+  }
+
+  measureRowVisibleWords(row, { viewportClip = false } = {}) {
+    const rawText = row.text?.textContent || row.record?.text || '';
+    const totalWords = Math.max(1, countWords(rawText));
+    const isClamped = !!row.text?.classList?.contains('clamped')
+      && row.text.clientHeight > 0
+      && row.text.scrollHeight > row.text.clientHeight + 1;
+    if (!isClamped && !viewportClip) return totalWords;
+    const textRect = row.text?.getBoundingClientRect?.();
+    if (!textRect || textRect.height <= 0) return totalWords;
+    let clipTop = -Infinity;
+    let clipBottom = textRect.bottom + 1;
+    if (viewportClip) {
+      const listRect = this.list.getBoundingClientRect();
+      clipTop = Math.max(textRect.top - 1, listRect.top - 1);
+      clipBottom = Math.min(clipBottom, listRect.bottom + 1);
+    }
+    const measured = countVisibleWordsInElement(row.text, {
+      clipTop,
+      clipBottom,
+      fallbackText: rawText,
+    });
+    return Math.max(1, measured);
   }
 
   measureAutoScrollItems() {
@@ -598,13 +758,7 @@ export class CommentsView {
     for (const row of this.nodes.values()) {
       const rect = row.element.getBoundingClientRect();
       if (!rect || rect.height <= 0) continue;
-      const rawText = row.text?.textContent || row.record?.text || '';
-      const totalWords = Math.max(1, rawText.trim().split(/\s+/).filter(Boolean).length);
-      let visibleWords = totalWords;
-      if (row.text?.classList?.contains('clamped') && row.text.clientHeight > 0 && row.text.scrollHeight > row.text.clientHeight + 2) {
-        const frac = Math.max(0.05, Math.min(1, row.text.clientHeight / row.text.scrollHeight));
-        visibleWords = Math.max(4, Math.round(totalWords * frac));
-      }
+      const visibleWords = this.measureRowVisibleWords(row, { viewportClip: false });
       items.push({ top: rect.top, bottom: rect.bottom, height: rect.height, words: visibleWords });
     }
     items.sort((a, b) => a.top - b.top);
@@ -645,42 +799,17 @@ export class CommentsView {
     this.autoScrollCarryMs = plan.carryMs;
     const beforeTop = this.list.scrollTop;
     const liveMax = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
-    this.holdScroll();
-    this.list.scrollTop = Math.min(liveMax, beforeTop + plan.deltaY);
-    const actualDelta = this.list.scrollTop - beforeTop;
-    this.expectedScrollTop = this.list.scrollTop;
-    if (actualDelta <= 0) return { done: true, cancelled: false, pauseMs: 0 };
+    const targetTop = Math.min(liveMax, beforeTop + plan.deltaY);
+    if (targetTop - beforeTop <= 0.5) return { done: true, cancelled: false, pauseMs: 0 };
 
     const animDuration = Math.max(100, Math.min(2000, Number(durationMs) || 500));
-    if (typeof this.inner.animate === 'function') {
-      const anim = this.inner.animate(
-        [
-          { transform: `translateY(${actualDelta}px)` },
-          { transform: 'translateY(0px)' },
-        ],
-        {
-          duration: animDuration,
-          easing: AUTO_SCROLL_EASING,
-          fill: 'both',
-        },
-      );
-      this.activeScrollAnim = anim;
-      try {
-        await anim.finished;
-      } catch {
-        return { done: false, cancelled: true, pauseMs: 0 };
-      } finally {
-        if (this.activeScrollAnim === anim) {
-          this.activeScrollAnim = null;
-          try { anim.cancel(); } catch {}
-        }
-      }
-    }
+    const animResult = await this.animateScrollTopTo(targetTop, animDuration);
+    if (animResult.cancelled) return { done: false, cancelled: true, pauseMs: 0 };
     this.checkAutoLoad();
     return {
       done: false,
       cancelled: false,
-      deltaY: actualDelta,
+      deltaY: animResult.deltaY,
       pauseMs: plan.pauseMs,
       bundledCount: plan.bundledCount,
       chunked: plan.chunked,
@@ -1341,6 +1470,10 @@ export class CommentsView {
 
   showEmpty(message) {
     this.cancelAutoScrollAnimation();
+    if (!message) {
+      this.inner.replaceChildren();
+      return;
+    }
     const label = document.createElement('p');
     label.className = 'empty';
     label.textContent = message;
@@ -1588,10 +1721,33 @@ export class CommentsView {
       heart.append(icon, 'Creator');
       actions.append(heart);
     }
-    const more = button('Read more', 'text-button', () => {
-      if (this.full.has(record.id)) this.full.delete(record.id);
-      else this.full.add(record.id);
-      this.updateMarks();
+    const more = button('Read more', 'text-button read-more-btn', () => {
+      const rowRef = this.nodes.get(record.id);
+      const prevVisibleWords = rowRef ? this.measureRowVisibleWords(rowRef, { viewportClip: false }) : 0;
+      const expanded = !this.full.has(record.id);
+      if (expanded) this.full.add(record.id);
+      else this.full.delete(record.id);
+      if (rowRef) {
+        this.updateRowMark(rowRef);
+        this.syncRowReadMore(rowRef);
+        const totalWords = Math.max(1, countWords(rowRef.text?.textContent || record.text || ''));
+        const listRect = this.list.getBoundingClientRect();
+        const elRect = rowRef.element.getBoundingClientRect();
+        const fullyVisibleInViewport = elRect.bottom <= listRect.bottom + 4;
+        const visibleWordsNow = expanded
+          ? (fullyVisibleInViewport ? totalWords : this.measureRowVisibleWords(rowRef, { viewportClip: true }))
+          : this.measureRowVisibleWords(rowRef, { viewportClip: false });
+        this.onReadMoreToggle?.({
+          id: record.id,
+          expanded,
+          prevVisibleWords,
+          visibleWordsNow,
+          totalWords,
+          fullyVisibleInViewport,
+        });
+      } else {
+        this.updateMarks();
+      }
     });
     actions.prepend(more);
     body.append(byline, text, actions);
@@ -1637,53 +1793,61 @@ export class CommentsView {
     return row;
   }
 
+  updateRowMark(row) {
+    const { record, element, text } = row;
+    const hit = this.active?.get(record.id);
+    const full = this.full.has(record.id);
+    // Timestamp-only mode always starts at the top of the comment and cuts it to four lines.
+    const cut = this.timestampOnly.checked && !full;
+    const preview = !!hit && !full && !cut;
+    const value = preview ? sidebarPreview(record.text, hit) : record.text || '(No text)';
+    const clamp = !full && !preview;
+    let changed = false;
+    element.classList.toggle('marked', !!hit || this.focused === record.id);
+    if (row.clamp !== clamp) {
+      row.clamp = clamp;
+      changed = true;
+    }
+    text.classList.toggle('clamped', clamp);
+    const nextHighlightKey = this.highlightKey || '';
+    if (row.displayed !== value || row.highlightKey !== nextHighlightKey) {
+      row.displayed = value;
+      row.highlightKey = nextHighlightKey;
+      text.replaceChildren();
+      appendCommentText(text, value, this.key, this.duration, this.seek, this.highlightRegex, record.emotes);
+      changed = true;
+    }
+    return changed;
+  }
+
   updateMarks() {
     let changed = false;
     for (const row of this.nodes.values()) {
-      const { record, element, text } = row;
-      const hit = this.active?.get(record.id);
-      const full = this.full.has(record.id);
-      // Timestamp-only mode always starts at the top of the comment and cuts it to four lines.
-      const cut = this.timestampOnly.checked && !full;
-      const preview = !!hit && !full && !cut;
-      const value = preview ? sidebarPreview(record.text, hit) : record.text || '(No text)';
-      const clamp = !full && !preview;
-      element.classList.toggle('marked', !!hit || this.focused === record.id);
-      if (row.clamp !== clamp) {
-        row.clamp = clamp;
-        changed = true;
-      }
-      text.classList.toggle('clamped', clamp);
-      const nextHighlightKey = this.highlightKey || '';
-      if (row.displayed !== value || row.highlightKey !== nextHighlightKey) {
-        row.displayed = value;
-        row.highlightKey = nextHighlightKey;
-        text.replaceChildren();
-        appendCommentText(text, value, this.key, this.duration, this.seek, this.highlightRegex, record.emotes);
-        changed = true;
-      }
+      if (this.updateRowMark(row)) changed = true;
     }
     if (changed) this.syncReadMore();
   }
 
+  syncRowReadMore(row) {
+    const full = this.full.has(row.record.id);
+    const original = row.record.text || '(No text)';
+    const isPreview = row.displayed !== original;
+    if (full) {
+      const needsToggle = exceedsClampLines(row.text);
+      row.more.hidden = !needsToggle;
+      row.more.textContent = 'Show less';
+      row.more.setAttribute('aria-expanded', 'true');
+    } else {
+      const clipped = row.text.classList.contains('clamped')
+        && row.text.scrollHeight > row.text.clientHeight + 1;
+      row.more.hidden = !clipped && !isPreview;
+      row.more.textContent = 'Read more';
+      row.more.setAttribute('aria-expanded', 'false');
+    }
+  }
+
   // Show "Read more" only when clamping actually hides text at the current panel width.
   syncReadMore() {
-    for (const row of this.nodes.values()) {
-      const full = this.full.has(row.record.id);
-      const original = row.record.text || '(No text)';
-      const isPreview = row.displayed !== original;
-      if (full) {
-        const needsToggle = exceedsClampLines(row.text);
-        row.more.hidden = !needsToggle;
-        row.more.textContent = 'Show less';
-        row.more.setAttribute('aria-expanded', 'true');
-      } else {
-        const clipped = row.text.classList.contains('clamped')
-          && row.text.scrollHeight > row.text.clientHeight + 1;
-        row.more.hidden = !clipped && !isPreview;
-        row.more.textContent = 'Read more';
-        row.more.setAttribute('aria-expanded', 'false');
-      }
-    }
+    for (const row of this.nodes.values()) this.syncRowReadMore(row);
   }
 }

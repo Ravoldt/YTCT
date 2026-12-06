@@ -1,4 +1,4 @@
-import { CommentsView } from './comments-view.mjs';
+import { CommentsView, computeExpandedCommentPauseMs } from './comments-view.mjs';
 import { extractCitedCommentIds, extractCitedCommentPairs, renderAnswer } from './answer-view.mjs';
 import { askOllama, loadedModel } from './ollama.mjs';
 import { askRemote, messageTokens } from './remote.mjs';
@@ -134,6 +134,9 @@ let tabWindowFocused = true;
 let pageTabVisible = true;
 let settingsTab = 'general';
 let pendingLargeLimitAck = false;
+let streamRenderTimer = null;
+let lastStreamRenderAt = 0;
+let streamPendingCompletedParents = new Set();
 let history = [];
 let historyDestination = '';
 let historyHasTranscript = false;
@@ -179,6 +182,9 @@ viewer = new CommentsView({
   },
   onRequestReplies: (commentId) => {
     tab('prioritize-replies', { commentId }).catch(() => {});
+  },
+  onReadMoreToggle: (info) => {
+    handleReadMoreAutoScroll(info);
   },
 });
 const actions = {
@@ -324,6 +330,24 @@ function pauseAutoScrollForInteraction(ms = 5000) {
   autoScrollPausedUntil = Math.max(autoScrollPausedUntil, performance.now() + ms);
   stopAutoScrollActivity();
   if (canAutoScrollNow()) scheduleAutoScrollStep(ms);
+}
+
+function handleReadMoreAutoScroll({ expanded, prevVisibleWords, visibleWordsNow, totalWords, fullyVisibleInViewport }) {
+  if (!settings.autoScrollEnabled || !canAutoScrollNow()) return;
+  autoScrollPausedUntil = 0;
+  stopAutoScrollActivity();
+  if (expanded) {
+    const targetWords = fullyVisibleInViewport ? totalWords : visibleWordsNow;
+    const newlyRevealedWords = Math.max(1, targetWords - Math.max(0, prevVisibleWords || 0));
+    const pauseMs = computeExpandedCommentPauseMs({
+      newlyRevealedWords,
+      wpm: settings.autoScrollWpm || 200,
+      durationMs: settings.autoScrollDurationMs || 500,
+    });
+    scheduleAutoScrollStep(pauseMs);
+  } else {
+    scheduleAutoScrollStep(1500);
+  }
 }
 
 function syncAutoScrollLoop(immediateDelay = null) {
@@ -1329,6 +1353,10 @@ function resetView(info) {
   showToast('');
   clearTimeout(searchTimer);
   clearTimeout(semanticQueryTimer);
+  clearTimeout(streamRenderTimer);
+  streamRenderTimer = null;
+  lastStreamRenderAt = 0;
+  streamPendingCompletedParents.clear();
   setAskExpanded(false);
   filterDrawerOpen = false;
   byId('preset-save-row').hidden = true;
@@ -1384,9 +1412,7 @@ function resetView(info) {
   updatePageHeader();
   updateComposer();
   if (!state) viewer.showEmpty('Open a YouTube video or community post.');
-  else if (state.progress?.status === 'scheduled') viewer.showEmpty(state.progress.reason || 'Collection will begin soon…');
-  else if (state.progress?.status === 'empty') viewer.showEmpty(state.progress.reason || 'No comments available.');
-  else viewer.showEmpty('Preparing the comments…');
+  else viewer.showEmpty('');
 }
 
 function formatCollectedTime(entry) {
@@ -1421,6 +1447,19 @@ async function loadEntryFromIdb(key) {
 function makeLazyAvatarLoader(key) {
   if (!key || !hasIndexedDb()) return null;
   return () => getExportAvatars(key);
+}
+
+function syncHeaderCount() {
+  const countEl = byId('count');
+  if (!countEl || !state) return;
+  const hasNarrowing = !!viewer?.query || !!byId('timestamp-only')?.checked || countActiveFilters(searchFilters) > 0;
+  if (hasNarrowing) return;
+  const live = Math.max(
+    Number(state.progress?.count) || 0,
+    state.streamMap?.size || 0,
+    viewer?.records?.length || 0,
+  );
+  if (live > 0) countEl.textContent = live.toLocaleString();
 }
 
 function updatePageHeader() {
@@ -1460,8 +1499,7 @@ function updatePageHeader() {
     statusEl.textContent = 'Streaming full export' + (direct.count ? ' · ' + direct.count.toLocaleString() : '') + pct + '…';
     statusEl.removeAttribute('title');
   } else if (progress.running) {
-    const phaseLabel = progress.phase === 'replies' ? ' replies' : '';
-    statusEl.textContent = 'Collecting' + phaseLabel + (progress.count ? ' · ' + progress.count.toLocaleString() : '') + '…';
+    statusEl.textContent = progress.phase === 'replies' ? 'Collecting replies…' : 'Collecting…';
     statusEl.removeAttribute('title');
   } else if (isFinalEntry) {
     const collected = formatCollectedTime(state.entry);
@@ -1480,12 +1518,42 @@ function updatePageHeader() {
     statusEl.textContent = progress.status === 'error' && progress.reason ? progress.reason : 'Not collected yet';
     statusEl.removeAttribute('title');
   }
+  if (progress.running) syncHeaderCount();
   if (mode === 'ai' && !job) {
     byId('ai-status').textContent = !activeLlm()
       ? 'Configure an LLM in Settings → LLM'
       : (progress.running && !state?.entry ? 'Collecting comments…' : 'Ready');
   }
   updateFeedToolsUi();
+}
+
+function flushStreamViewer(current) {
+  clearTimeout(streamRenderTimer);
+  streamRenderTimer = null;
+  if (!current || state !== current || !current.streamMap?.size) return;
+  lastStreamRenderAt = performance.now();
+  const completedReplyParents = streamPendingCompletedParents.size ? [...streamPendingCompletedParents] : null;
+  streamPendingCompletedParents.clear();
+  const streamEntry = {
+    streaming: true,
+    snapshot: {
+      source: current.streamMeta.source,
+      metadata: current.streamMeta.metadata,
+      reportedCount: current.streamMeta.reportedCount,
+      collection: { status: 'partial', reason: 'collection in progress', pendingPages: 1, limitReached: false },
+      stats: { requests: 0, attempts: 0, sort: '', errors: [] },
+      avatars: current.streamAvatars,
+      comments: [...current.streamMap.values()],
+    },
+  };
+  current.entry = streamEntry;
+  viewer.load(streamEntry, {
+    streaming: true,
+    completedReplyParents,
+  });
+  updateSearchUi();
+  updatePageHeader();
+  updateComposer();
 }
 
 function applyStreamBatch(current, batch) {
@@ -1517,32 +1585,31 @@ function applyStreamBatch(current, batch) {
       added.push(comment);
     }
   }
-  if (!added.length && !(batch.completedReplyParents?.length)) return;
-  const streamEntry = {
-    streaming: true,
-    snapshot: {
-      source: current.streamMeta.source,
-      metadata: current.streamMeta.metadata,
-      reportedCount: current.streamMeta.reportedCount,
-      collection: { status: 'partial', reason: 'collection in progress', pendingPages: 1, limitReached: false },
-      stats: { requests: 0, attempts: 0, sort: '', errors: [] },
-      avatars: current.streamAvatars,
-      comments: [...current.streamMap.values()],
-    },
-  };
-  current.entry = streamEntry;
-  viewer.load(streamEntry, {
-    streaming: true,
-    completedReplyParents: batch.completedReplyParents || null,
-  });
-  updateSearchUi();
-  updatePageHeader();
-  updateComposer();
+  if (Array.isArray(batch.completedReplyParents)) {
+    for (const pid of batch.completedReplyParents) {
+      if (pid) streamPendingCompletedParents.add(pid);
+    }
+  }
+  if (!added.length && !streamPendingCompletedParents.size) return;
+  syncHeaderCount();
   if (added.length) feedSemanticStreamBatch(added);
+  const total = current.streamMap.size;
+  const minInterval = total >= 30000 ? 3500 : total >= 10000 ? 2000 : total >= 2000 ? 800 : 250;
+  const urgent = !current.entry || (Array.isArray(batch.completedReplyParents) && batch.completedReplyParents.length > 0);
+  const elapsed = performance.now() - lastStreamRenderAt;
+  if (urgent || (!streamRenderTimer && elapsed >= minInterval)) {
+    flushStreamViewer(current);
+  } else if (!streamRenderTimer) {
+    const delay = Math.max(50, minInterval - elapsed);
+    streamRenderTimer = setTimeout(() => flushStreamViewer(current), delay);
+  }
 }
 
 function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvatarsKey = '' } = {}) {
   if (!state || !entry) return;
+  clearTimeout(streamRenderTimer);
+  streamRenderTimer = null;
+  streamPendingCompletedParents.clear();
   const previous = state.entry;
   const wasStreaming = !!previous?.streaming;
   state.streamMap = null;
@@ -1852,10 +1919,24 @@ function renderAskHistoryPanel() {
     card.className = 'history-card';
 
     if (askHistoryScope === 'all' && conv.title) {
-      const vTitle = document.createElement('div');
+      const hasLink = YTCT.isMediaSource(conv.key);
+      const vTitle = document.createElement(hasLink ? 'a' : 'div');
       vTitle.className = 'history-video-title';
       vTitle.textContent = conv.title;
       vTitle.title = conv.title;
+      if (hasLink) {
+        const dest = YTCT.sourceLink(conv.key);
+        vTitle.href = dest.href;
+        vTitle.target = '_blank';
+        vTitle.rel = 'noopener noreferrer';
+        vTitle.addEventListener('click', (event) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+          event.preventDefault();
+          if (conv.key === currentKey) return;
+          if (tabId > 0) chrome.tabs.update(tabId, { url: dest.href }).catch(() => {});
+          else chrome.tabs.create({ url: dest.href }).catch(() => {});
+        });
+      }
       card.append(vTitle);
     }
 
@@ -2097,10 +2178,11 @@ async function preparePage(current) {
       }
     }
     if (state === current && !current.entry) {
-      if (current.progress?.status === 'empty') viewer.showEmpty(current.progress.reason || 'No comments available.');
-      else if (current.progress?.status === 'scheduled') viewer.showEmpty(current.progress.reason || 'Collection will begin soon…');
-      else if (current.progress?.running) viewer.showEmpty('Collecting comments…');
-      else viewer.showEmpty('Use Collect to load comments from this YouTube page.');
+      if (current.progress?.status === 'empty' || current.progress?.status === 'scheduled' || current.progress?.running) {
+        viewer.showEmpty('');
+      } else {
+        viewer.showEmpty('Use Collect to load comments from this YouTube page.');
+      }
     }
   } catch (error) {
     if (state === current) notice(error.message);
@@ -2132,10 +2214,8 @@ function accept(message) {
       state.progress = message.progress;
       state.dark = message.dark;
       updatePageHeader();
-      if (!state.entry) {
-        if (state.progress?.status === 'empty') viewer.showEmpty(state.progress.reason || 'No comments available.');
-        else if (state.progress?.status === 'scheduled') viewer.showEmpty(state.progress.reason || 'Collection will begin soon…');
-        else if (state.progress?.running) viewer.showEmpty('Collecting comments…');
+      if (!state.entry && (state.progress?.status === 'empty' || state.progress?.status === 'scheduled' || state.progress?.running)) {
+        viewer.showEmpty('');
       }
     }
     syncAutoScrollLoop();
@@ -4750,6 +4830,10 @@ byId('follow')?.addEventListener('click', () => {
 for (const evt of ['wheel', 'pointerdown', 'touchstart', 'click']) {
   document.addEventListener(evt, (event) => {
     if (!byId('timestamp-only').checked && event.target?.closest?.('#follow')) return;
+    if (event.target?.closest?.('.read-more-btn')) {
+      if (evt === 'pointerdown' || evt === 'touchstart') stopAutoScrollActivity();
+      return;
+    }
     pauseAutoScrollForInteraction(5000);
   }, { passive: true, capture: true });
 }
@@ -5247,6 +5331,8 @@ window.addEventListener('pagehide', () => {
   closing = true;
   clearTimeout(reconnect);
   clearTimeout(modelReconnect);
+  clearTimeout(streamRenderTimer);
+  streamRenderTimer = null;
   stopAutoScrollActivity();
   clearTimeout(toastTimer);
   clearTimeout(toastExitTimer);

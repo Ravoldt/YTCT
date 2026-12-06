@@ -120,6 +120,8 @@
       sortApplied: '',
       sortConfirmed: false,
       switchedFromTop: false,
+      fallbackNewestToken: null,
+      fallbackNewestUsed: false,
       reported: 0,
       startedAt: null,
       lastGainAt: 0,
@@ -568,7 +570,11 @@
     const hasCompleted = Array.isArray(completedParents) && completedParents.length > 0;
     if (!hasComments && !hasCompleted) return;
     const firstBatch = state.streamedCount === 0 && hasComments;
-    if (!force && !firstBatch && now - state.lastStreamFlush < 300) return;
+    const flushIntervalMs = state.comments.size >= 20000 ? 3000
+      : state.comments.size >= 5000 ? 1500
+      : state.comments.size >= 1000 ? 750
+      : 300;
+    if (!force && !firstBatch && now - state.lastStreamFlush < flushIntervalMs) return;
     state.lastStreamFlush = now;
     const comments = state.pendingStreamBatch.splice(0);
     const avatarsDelta = Object.keys(state.pendingAvatars).length ? { ...state.pendingAvatars } : null;
@@ -654,10 +660,14 @@
       && state.reported > 0 && state.oversizedThreshold > 0
       && state.reported > state.oversizedThreshold;
     const wantTop = exceedsCap && state.oversizedCollectSort !== 'newest';
+    const newestOpt = opts.find((o) => /new/i.test(o.title)) || null;
     const chosen = wantTop
       ? (opts.find((o) => /top/i.test(o.title)) || opts[0])
-      : opts.find((o) => /new/i.test(o.title));
+      : newestOpt;
     if (!chosen) return;
+    if (wantTop && newestOpt && newestOpt.token !== chosen.token) {
+      state.fallbackNewestToken = { token: newestOpt.token, endpoint: newestOpt.endpoint, title: newestOpt.title };
+    }
     state.sortRequested = true;
     if (chosen.selected) {
       state.sortApplied = chosen.title;
@@ -1179,106 +1189,131 @@
         throw new Error('no comment tokens found — scroll to the comments, then retry');
       }
 
-      // Phase 1: Collect ALL top-level comments first (interrupting immediately for user-clicked reply threads).
-      state.phase = 'top';
-      while (state.priorityQueue.length || state.queue.some((item) => !item.parent || item.isSort)) {
-        signal.throwIfAborted();
-        if (!isCurrentCollection(job)) return;
-        entry = pickTopOrPriorityJob();
-        if (!entry) break;
-        const isPriorityReply = !!entry.parent;
-        const parentId = entry.parent;
-        let outcome;
-        try {
-          outcome = await processEntry(cfg, job, entry, signal);
-        } catch (err) {
-          if (isPriorityReply && !signal.aborted && err?.message !== 'request budget reached') {
-            state.errors.push('Reply thread skipped: ' + (err?.message || err));
-            state.seenTokens.add(entry.key);
-            state.queuedKeys.delete(entry.key);
-            entry = null;
-            flushStreamBatch(true, [parentId]);
-            continue;
-          }
-          throw err;
-        }
-        entry = null;
-        if (!isCurrentCollection(job)) return;
-        const completed = isPriorityReply && state.completedReplyParents.has(parentId) ? [parentId] : null;
-        flushStreamBatch(isPriorityReply, completed);
-        if (!isPriorityReply) {
-          // Do not count sort-switch overlap pages as idle failures.
-          idle = outcome.added || outcome.emptyReply || state.switchedFromTop ? 0 : idle + 1;
-        }
-        updateProgressUI();
-        if (state.limitReached) {
-          stopReason = 'Comment export reached its size limit';
-          break;
-        }
-        const idleLimit = state.incremental && state.overlapReached ? 30 : 25;
-        if (idle > idleLimit && state.queue.some((item) => !item.parent)) {
-          stopReason = 'no new comments in ' + (idleLimit + 1) + ' consecutive pages';
-          break;
-        }
-        if (state.priorityQueue.length || state.queue.some((item) => !item.parent || item.isSort)) {
-          await paceDelay(isPriorityReply ? 25 : DELAY_MS, signal);
-        }
-      }
-      flushStreamBatch(true);
-
-      // Phase 2: Fetch all remaining reply threads concurrently for dramatically faster completion.
-      if (!stopReason && !state.limitReached && (state.priorityQueue.length || state.queue.some((item) => !!item.parent))) {
-        state.phase = 'replies';
-        updateProgressUI(true);
-        const workerLoop = async (workerIdx) => {
-          while (!stopReason && !state.limitReached) {
-            signal.throwIfAborted();
-            if (!isCurrentCollection(job)) return;
-            // Scale down concurrency briefly when YouTube signals 429 rate limiting.
-            if (workerIdx >= 2 && Date.now() < state.rateLimitedUntil) {
-              await sleep(600, signal);
+      // Collect top-level comments then replies. If oversized Top-comments sort exhausts early
+      // (YouTube caps Top-sort pagination far below total reportedCount), seamlessly continue with
+      // Newest-first in pass 2 to fill the user's configured budget without losing Top comments.
+      for (let pass = 0; pass < 2; pass++) {
+        // Phase 1: Collect ALL top-level comments first (interrupting immediately for user-clicked reply threads).
+        state.phase = 'top';
+        while (state.priorityQueue.length || state.queue.some((item) => !item.parent || item.isSort)) {
+          signal.throwIfAborted();
+          if (!isCurrentCollection(job)) return;
+          entry = pickTopOrPriorityJob();
+          if (!entry) break;
+          const isPriorityReply = !!entry.parent;
+          const parentId = entry.parent;
+          let outcome;
+          try {
+            outcome = await processEntry(cfg, job, entry, signal);
+          } catch (err) {
+            if (isPriorityReply && !signal.aborted && err?.message !== 'request budget reached') {
+              state.errors.push('Reply thread skipped: ' + (err?.message || err));
+              state.seenTokens.add(entry.key);
+              state.queuedKeys.delete(entry.key);
+              entry = null;
+              flushStreamBatch(true, [parentId]);
               continue;
             }
-            const next = pickReplyJob();
-            if (!next) {
-              // Wait briefly if another worker might discover a nested "Show more replies" continuation.
-              if (state.activeReplyFetches.size > 0) {
-                await sleep(120, signal);
+            throw err;
+          }
+          entry = null;
+          if (!isCurrentCollection(job)) return;
+          const completed = isPriorityReply && state.completedReplyParents.has(parentId) ? [parentId] : null;
+          flushStreamBatch(isPriorityReply, completed);
+          if (!isPriorityReply) {
+            // Do not count sort-switch overlap pages as idle failures.
+            idle = outcome.added || outcome.emptyReply || state.switchedFromTop ? 0 : idle + 1;
+          }
+          updateProgressUI();
+          if (state.limitReached) {
+            stopReason = 'Comment export reached its size limit';
+            break;
+          }
+          const idleLimit = state.incremental && state.overlapReached ? 30 : 25;
+          if (idle > idleLimit && state.queue.some((item) => !item.parent)) {
+            stopReason = 'no new comments in ' + (idleLimit + 1) + ' consecutive pages';
+            break;
+          }
+          if (state.priorityQueue.length || state.queue.some((item) => !item.parent || item.isSort)) {
+            await paceDelay(isPriorityReply ? 25 : DELAY_MS, signal);
+          }
+        }
+        flushStreamBatch(true);
+
+        // Phase 2: Fetch all remaining reply threads concurrently for dramatically faster completion.
+        if (!stopReason && !state.limitReached && (state.priorityQueue.length || state.queue.some((item) => !!item.parent))) {
+          state.phase = 'replies';
+          updateProgressUI(true);
+          const workerLoop = async (workerIdx) => {
+            while (!stopReason && !state.limitReached) {
+              signal.throwIfAborted();
+              if (!isCurrentCollection(job)) return;
+              // Scale down concurrency briefly when YouTube signals 429 rate limiting.
+              if (workerIdx >= 2 && Date.now() < state.rateLimitedUntil) {
+                await sleep(600, signal);
                 continue;
               }
-              return;
-            }
-            const parentId = next.parent;
-            const wasPrioritized = state.prioritizedParents.has(parentId);
-            try {
-              await processEntry(cfg, job, next, signal);
-            } catch (err) {
-              if (signal.aborted || !isCurrentCollection(job) || err?.message === 'request budget reached') {
-                if (!state.seenTokens.has(next.key)) state.queue.unshift(next);
-                throw err;
+              const next = pickReplyJob();
+              if (!next) {
+                // Wait briefly if another worker might discover a nested "Show more replies" continuation.
+                if (state.activeReplyFetches.size > 0) {
+                  await sleep(120, signal);
+                  continue;
+                }
+                return;
               }
-              // Single reply thread failure logs a warning and continues collecting remaining replies.
-              state.errors.push('Reply thread skipped: ' + (err?.message || err));
-              state.seenTokens.add(next.key);
-              state.queuedKeys.delete(next.key);
+              const parentId = next.parent;
+              const wasPrioritized = state.prioritizedParents.has(parentId);
+              try {
+                await processEntry(cfg, job, next, signal);
+              } catch (err) {
+                if (signal.aborted || !isCurrentCollection(job) || err?.message === 'request budget reached') {
+                  if (!state.seenTokens.has(next.key)) state.queue.unshift(next);
+                  throw err;
+                }
+                // Single reply thread failure logs a warning and continues collecting remaining replies.
+                state.errors.push('Reply thread skipped: ' + (err?.message || err));
+                state.seenTokens.add(next.key);
+                state.queuedKeys.delete(next.key);
+              }
+              if (!isCurrentCollection(job)) return;
+              const doneParents = state.completedReplyParents.has(parentId) ? [parentId] : null;
+              flushStreamBatch(wasPrioritized, doneParents);
+              updateProgressUI();
+              if (state.limitReached) {
+                stopReason = 'Comment export reached its size limit';
+                return;
+              }
+              if (state.priorityQueue.length || state.queue.length) {
+                await paceDelay(wasPrioritized ? 20 : 40, signal);
+              }
             }
-            if (!isCurrentCollection(job)) return;
-            const doneParents = state.completedReplyParents.has(parentId) ? [parentId] : null;
-            flushStreamBatch(wasPrioritized, doneParents);
-            updateProgressUI();
-            if (state.limitReached) {
-              stopReason = 'Comment export reached its size limit';
-              return;
-            }
-            if (state.priorityQueue.length || state.queue.length) {
-              await paceDelay(wasPrioritized ? 20 : 40, signal);
-            }
-          }
-        };
-        const workerCount = Math.min(REPLY_CONCURRENCY, Math.max(1, state.priorityQueue.length + state.queue.length));
-        await Promise.all(Array.from({ length: workerCount }, (_, idx) => workerLoop(idx)));
+          };
+          const workerCount = Math.min(REPLY_CONCURRENCY, Math.max(1, state.priorityQueue.length + state.queue.length));
+          await Promise.all(Array.from({ length: workerCount }, (_, idx) => workerLoop(idx)));
+        }
+        flushStreamBatch(true);
+
+        const canFallbackToNewest = pass === 0 && !stopReason && !state.limitReached
+          && !state.incremental && !state.directExport
+          && !!state.fallbackNewestToken && !state.fallbackNewestUsed
+          && state.commentBytes < state.limitBytes * 0.9
+          && state.comments.size < state.maxComments
+          && state.reported > state.comments.size * 1.25;
+        if (!canFallbackToNewest) break;
+        const fb = state.fallbackNewestToken;
+        state.fallbackNewestUsed = true;
+        state.fallbackNewestToken = null;
+        const fbKey = tokenKey(fb.endpoint, fb.token);
+        state.seenTokens.delete(fbKey);
+        state.queuedKeys.add(fbKey);
+        state.switchedFromTop = true;
+        state.queue.unshift({ key: fbKey, token: fb.token, parent: null, endpoint: fb.endpoint, isSort: true });
+        state.sortApplied = state.sortApplied
+          ? state.sortApplied + ' + ' + (fb.title || 'Newest first')
+          : (fb.title || 'Newest first');
+        idle = 0;
       }
-      flushStreamBatch(true);
     } catch (error) {
       if (!isCurrentCollection(job)) return;
       stopReason = job.reason || error.message || String(error);
@@ -1571,7 +1606,7 @@
     if (h1 && h1.textContent && h1.textContent.trim()) return cleanLabel(h1.textContent, 90);
     const og = document.querySelector('meta[property="og:title"]');
     if (og && og.content) return cleanLabel(og.content, 90);
-    const doc = cleanLabel(document.title.replace(/\s*-\s*YouTube\s*$/, ''), 90);
+    const doc = cleanLabel(document.title.replace(/^\(\d+\+?\)\s*/, '').replace(/\s*-\s*YouTube\s*$/, ''), 90);
     return doc || 'comments';
   }
 

@@ -237,8 +237,19 @@
     return true;
   }
 
+  function stripNotificationPrefix(text) {
+    return String(text || '').replace(/^\(\d+\+?\)\s*/, '').trim();
+  }
+
   function title() {
-    return document.title.replace(/\s*-\s*YouTube\s*$/, '').trim();
+    if (source?.key.startsWith('video:')) {
+      const watch = document.querySelector('ytd-watch-flexy[video-id]');
+      if (watch?.getAttribute('video-id') === source.key.slice(6)) {
+        const heading = watch.querySelector('ytd-watch-metadata h1 yt-formatted-string, ytd-watch-metadata h1')?.textContent?.trim();
+        if (heading) return heading;
+      }
+    }
+    return stripNotificationPrefix(document.title.replace(/\s*-\s*YouTube\s*$/, '').trim());
   }
 
   // ---- theater mode while the side panel is open
@@ -735,6 +746,91 @@
       || [...document.querySelectorAll('yt-sort-filter-sub-menu-renderer, #sort-menu')].find(visible);
   }
 
+  const SAFE_SVG_TAGS = new Set(['path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'ellipse', 'g']);
+  const SAFE_SVG_ATTRS = new Set([
+    'viewBox', 'width', 'height', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
+    'd', 'cx', 'cy', 'r', 'x', 'y', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2', 'points', 'transform',
+  ]);
+  let cachedOpenerSvgText = null;
+  let openerSvgFetchPromise = null;
+
+  function buildSafeSvgFromMarkup(markup) {
+    try {
+      const parsed = new DOMParser().parseFromString(markup, 'image/svg+xml');
+      const root = parsed.documentElement;
+      if (!root || root.tagName.toLowerCase() !== 'svg') return null;
+      const out = svg('svg', {
+        viewBox: root.getAttribute('viewBox') || '0 0 24 24',
+        width: 24,
+        height: 24,
+        'aria-hidden': true,
+      });
+      for (const attr of ['fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin']) {
+        const val = root.getAttribute(attr);
+        if (val) out.setAttribute(attr, val);
+      }
+      out.style.pointerEvents = 'none';
+      const cloneChildren = (srcParent, dstParent) => {
+        for (const child of srcParent.children) {
+          const tag = child.tagName.toLowerCase();
+          if (!SAFE_SVG_TAGS.has(tag)) continue;
+          const el = document.createElementNS(svgNS, tag);
+          for (const attr of child.attributes) {
+            if (SAFE_SVG_ATTRS.has(attr.name)) el.setAttribute(attr.name, attr.value);
+          }
+          cloneChildren(child, el);
+          dstParent.append(el);
+        }
+      };
+      cloneChildren(root, out);
+      return out.childNodes.length ? out : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildFallbackOpenerIcon() {
+    const out = svg('svg', {
+      viewBox: '0 0 24 24', width: 24, height: 24, fill: 'none', stroke: 'currentColor',
+      'stroke-width': 1.75, 'stroke-linecap': 'round', 'aria-hidden': true,
+    });
+    out.style.pointerEvents = 'none';
+    out.append(
+      svg('path', { d: 'M8 19v-1.5H6.5a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-5L10.25 19' }),
+      svg('path', { d: 'M10.25 19 8 20.5V19', 'stroke-linejoin': 'round' }),
+      svg('path', { d: 'M7.5 9h9m-9 3.5H13' }),
+    );
+    return out;
+  }
+
+  function mountOpenerIcon(opener) {
+    if (cachedOpenerSvgText) {
+      const node = buildSafeSvgFromMarkup(cachedOpenerSvgText);
+      if (node) {
+        opener.replaceChildren(node);
+        return;
+      }
+    }
+    opener.replaceChildren(buildFallbackOpenerIcon());
+    // Load icons/comments.svg dynamically via fetch + inline SVG rather than CSS mask URLs
+    // because Blink rejects cross-origin chrome-extension:// SVG mask documents on https:// frames.
+    if (!openerSvgFetchPromise) {
+      const iconUrl = chrome.runtime.getURL('icons/comments.svg');
+      openerSvgFetchPromise = fetch(iconUrl)
+        .then((res) => (res.ok ? res.text() : ''))
+        .then((text) => {
+          if (text && text.includes('<svg')) cachedOpenerSvgText = text;
+          return cachedOpenerSvgText;
+        })
+        .catch(() => null);
+    }
+    openerSvgFetchPromise.then((text) => {
+      if (!text || !opener.isConnected) return;
+      const node = buildSafeSvgFromMarkup(text);
+      if (node) opener.replaceChildren(node);
+    });
+  }
+
   function svg(name, attributes = {}) {
     const element = document.createElementNS(svgNS, name);
     for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
@@ -891,13 +987,7 @@
         if (panels.size) sendAll({ event: 'panel-close' });
         else worker({ type: 'open-panel' }).catch((error) => { opener.title = error.message; });
       });
-      const iconUrl = chrome.runtime.getURL('icons/comments.svg');
-      const icon = document.createElement('span');
-      icon.setAttribute('aria-hidden', 'true');
-      icon.style.cssText = 'display:inline-block;width:24px;height:24px;background-color:currentColor;' +
-        '-webkit-mask:url("' + iconUrl + '") center/contain no-repeat;' +
-        'mask:url("' + iconUrl + '") center/contain no-repeat;pointer-events:none';
-      opener.append(icon);
+      mountOpenerIcon(opener);
       bar.append(downloadButton, opener);
       place.insertBefore(bar, place.firstChild);
     }

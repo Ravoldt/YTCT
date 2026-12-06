@@ -325,7 +325,8 @@ fieldset select.wide-select { width: auto; max-width: 220px; }
 .history-card { border: 1px solid var(--rule); border-radius: 9px; background: var(--surface); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
 .history-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .history-question { font-weight: 600; color: var(--ink); font-size: 12.5px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-.history-video-title { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history-video-title { display: block; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
+a.history-video-title:hover { text-decoration: underline; }
 .history-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; color: var(--muted); font-size: 11px; }
 .history-model-tag { padding: 0 6px; border-radius: 9px; border: 1px solid var(--rule); background: var(--page); color: var(--ink); font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-metrics { display: flex; flex-wrap: wrap; gap: 4px; font-variant-numeric: tabular-nums; }
