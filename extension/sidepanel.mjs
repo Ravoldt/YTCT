@@ -54,6 +54,7 @@ let leasedDestination = '';
 let releasePending = Promise.resolve();
 let mode = 'search';
 let askExpanded = false;
+let hasUnreadAskAnswer = false;
 let searchDraft = '';
 let questionDraft = '';
 let searchTimer;
@@ -401,6 +402,34 @@ function updateFeedToolsUi() {
   syncAutoScrollLoop();
 }
 
+function updateAskModeIndicator() {
+  const btn = byId('ai-mode');
+  if (!btn) return;
+  const baseLabel = 'Ask ' + assistantLabel(llm);
+  const showDot = hasUnreadAskAnswer && mode !== 'ai';
+  btn.classList.toggle('has-unread', showDot);
+  const label = showDot ? baseLabel + ' (new answer available)' : baseLabel;
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+}
+
+function setUnreadAskAnswer(unread) {
+  const next = !!unread && mode !== 'ai';
+  hasUnreadAskAnswer = next;
+  updateAskModeIndicator();
+}
+
+function idleAiStatus() {
+  if (!activeLlm()) return 'Configure an LLM in Settings → LLM';
+  if (state?.progress?.running && !state?.entry) return 'Collecting comments…';
+  if (state && !state.entry) {
+    return state.progress?.status === 'empty'
+      ? 'Ready (no comments)'
+      : 'Ready (comments not collected)';
+  }
+  return 'Ready';
+}
+
 function applyAssistantName() {
   const name = assistantLabel(llm);
   const label = 'Ask ' + name;
@@ -408,15 +437,12 @@ function applyAssistantName() {
   byId('ai-heading').textContent = label;
   byId('ai').setAttribute('aria-label', label);
   byId('ai-resize').setAttribute('aria-label', 'Resize ' + label);
-  byId('ai-mode').setAttribute('aria-label', label);
-  byId('ai-mode').title = label;
+  updateAskModeIndicator();
   const placeholder = 'Ask ' + name;
   askInput.placeholder = placeholder;
   askInput.setAttribute('aria-label', placeholder);
   if (mode === 'ai' && !job) {
-    byId('ai-status').textContent = !activeLlm()
-      ? 'Configure an LLM in Settings → LLM'
-      : (state?.progress?.running && !state?.entry ? 'Collecting comments…' : 'Ready');
+    byId('ai-status').textContent = idleAiStatus();
   }
 }
 
@@ -480,6 +506,7 @@ function stopAsking() {
 
 function clearChat() {
   stopAsking();
+  setUnreadAskAnswer(false);
   history = [];
   historyDestination = '';
   historyHasTranscript = false;
@@ -489,9 +516,7 @@ function clearChat() {
   chat.replaceChildren();
   resetVideoCost();
   clearTelemetry();
-  byId('ai-status').textContent = !activeLlm()
-    ? 'Configure an LLM in Settings → LLM'
-    : (state?.progress?.running && !state?.entry ? 'Collecting comments…' : 'Ready');
+  byId('ai-status').textContent = idleAiStatus();
   chrome.storage.session.remove('chat:' + tabId).catch(() => { });
   updateComposer();
 }
@@ -1253,17 +1278,26 @@ function setMode(next) {
   if (ai) askInput.value = questionDraft;
   else query.value = searchDraft;
   if (ai) {
-    viewer.setSearchState({ query: '' });
+    setUnreadAskAnswer(false);
+    if (viewer.query) viewer.setSearchState({ query: '' });
     applyAssistantName();
     renderTelemetry();
     chat.scrollTop = chat.scrollHeight;
     resizeAskInput();
     requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); });
   } else {
-    stopAsking();
+    if (!job && !telemetryTesting && leaseRequested) release();
+    updateAskModeIndicator();
     resizeSearchInput();
     requestAnimationFrame(resizeSearchInput);
-    applySearchNow();
+    if (query.value.trim() || viewer.query) applySearchNow();
+    else {
+      updateSearchUi();
+      if (searchMode === 'semantic' && settings.semanticSearchEnabled && state?.entry
+        && semanticIndexedKey !== semanticKeyForState()) {
+        ensureSemanticIndexed();
+      }
+    }
   }
   updateComposer();
   updateFeedToolsUi();
@@ -1271,7 +1305,7 @@ function setMode(next) {
 
 function updateComposer() {
   const value = mode === 'ai' ? askInput.value : query.value;
-  byId('send').disabled = !state?.entry || !!job || !value.trim();
+  byId('send').disabled = !state || !!job || !value.trim();
 }
 
 function stopCountPolling() {
@@ -1348,6 +1382,7 @@ function startCountPolling(current, checkImmediately = false) {
 
 function resetView(info) {
   stopAsking();
+  setUnreadAskAnswer(false);
   stopCountPolling();
   hideRegexErrorTip();
   showToast('');
@@ -1520,9 +1555,7 @@ function updatePageHeader() {
   }
   if (progress.running) syncHeaderCount();
   if (mode === 'ai' && !job) {
-    byId('ai-status').textContent = !activeLlm()
-      ? 'Configure an LLM in Settings → LLM'
-      : (progress.running && !state?.entry ? 'Collecting comments…' : 'Ready');
+    byId('ai-status').textContent = idleAiStatus();
   }
   updateFeedToolsUi();
 }
@@ -2842,9 +2875,24 @@ async function confirmIncompleteCollection(current, signal) {
   const reported = Number(snap?.reportedCount) || 0;
   if (current?.progress?.running) {
     const soFar = Math.max(loaded, Number(current.progress.count) || 0);
-    const text = 'Comments are still being collected (' + soFar.toLocaleString()
-      + ' collected so far). Wait for collection to finish, or send now using only the currently loaded comments?';
+    const text = soFar > 0
+      ? 'Comments are still being collected (' + soFar.toLocaleString()
+        + ' collected so far). Wait for collection to finish, or send now using only the currently loaded comments?'
+      : 'Comments are still being collected. Wait for collection to finish, or send now without comments?';
     return confirmAction(text, 'Send anyway', signal);
+  }
+  if (!current?.entry) {
+    if (current?.progress?.status === 'empty') return true;
+    const emptyKey = (current?.pageId || '') + ':no-comments';
+    if (confirmedPartialKey === emptyKey) return true;
+    const withTranscript = settings.shareTranscript && current?.key?.startsWith('video:');
+    const sourceLabel = current?.key?.startsWith('post:')
+      ? 'post details'
+      : (withTranscript ? 'video details and transcript' : 'video details');
+    const text = 'No comments are loaded yet. Send your question using only the ' + sourceLabel + '?';
+    if (!await confirmAction(text, 'Send anyway', signal)) return false;
+    confirmedPartialKey = emptyKey;
+    return true;
   }
   if (snap?.collection?.status === 'partial' || snap?.collection?.limitReached) {
     const partialKey = (current.pageId || '') + ':' + (snap?.exportedAt || '');
@@ -2956,11 +3004,11 @@ async function sourceImages(meta, signal) {
 }
 
 async function ask(question) {
-  if (!state?.entry || job || mode !== 'ai' || !question) return;
+  if (!state || job || mode !== 'ai' || !question) return;
   const current = state;
   const task = job = { controller: new AbortController() };
   const signal = task.controller.signal;
-  const isCurrent = () => job === task && state === current && mode === 'ai' && !signal.aborted;
+  const isCurrent = () => job === task && state === current && !signal.aborted;
   const status = (text) => { if (isCurrent()) byId('ai-status').textContent = text; };
   const options = settings;
   let timer;
@@ -3023,7 +3071,18 @@ async function ask(question) {
       leasedDestination = '';
       status('Connecting to ' + (PROVIDERS[profile.provider]?.label || profile.provider) + '…');
     }
-    const entry = current.entry;
+    const isEmptySource = !current.entry && current.progress?.status === 'empty';
+    const entry = current.entry || {
+      snapshot: {
+        source: YTCT.sourceLink(current.key).href,
+        metadata: { title: current.title || '', kind: current.key.split(':')[0] },
+        collection: {
+          status: isEmptySource ? 'complete' : 'partial',
+          reason: current.progress?.reason || (isEmptySource ? 'No comments available' : 'comments not collected'),
+        },
+        comments: [],
+      },
+    };
     if (includeTranscript && !current.transcript && !current.transcriptTried) {
       current.transcriptTried = true;
       status('Fetching transcript…');
@@ -3046,7 +3105,7 @@ async function ask(question) {
       entry: { ...entry, transcript: includeTranscript ? current.transcript : null },
       meta, key: current.key, contextWindow, maxOutputTokens, commentRows: YTCT.commentRows(entry), images,
     };
-    await worker('mark-used', { key: current.key, pageId: current.pageId });
+    await worker('mark-used', { key: current.key, pageId: current.pageId }).catch(() => {});
     signal.throwIfAborted();
     asked = bubble('user', question);
     answerNode = bubble('assistant');
@@ -3065,7 +3124,7 @@ async function ask(question) {
       if (!isCurrent()) return;
       if (!latestThinking && !latest) return;
       answerNode.hidden = false;
-      const atBottom = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 35;
+      const atBottom = mode === 'ai' && (chat.scrollHeight - chat.clientHeight - chat.scrollTop < 35);
       if (latestThinking) {
         if (!thinkingUi) {
           thinkingUi = createThinkingBlock(latestThinking, { streaming: !latest, open: !latest });
@@ -3195,7 +3254,7 @@ async function ask(question) {
     if (response.context.trimmed) scope.push('Older chat turns omitted from the prompt');
     if (response.metrics?.done_reason === 'length') scope.push('Answer reached the output limit');
     if (scope.length) bubble('note', scope.join(' · '));
-    if (profile.provider === 'ollama' && Number(profile.idleUnloadSeconds) !== IMMEDIATE_LOCAL_UNLOAD) {
+    if (profile.provider === 'ollama' && mode === 'ai' && Number(profile.idleUnloadSeconds) !== IMMEDIATE_LOCAL_UNLOAD) {
       const model = await loadedModel(profile.model).catch(() => acquired.resident);
       if (isCurrent()) {
         updateTelemetryFromResponse({
@@ -3210,29 +3269,34 @@ async function ask(question) {
         await persistActiveConversation();
       }
     }
-    status('Ready');
+    if (mode !== 'ai') setUnreadAskAnswer(true);
+    status(idleAiStatus());
   } catch (error) {
     if (isCurrent()) {
       if (!answerNode?.textContent?.trim()) answerNode?.remove();
       bubble('error', error.message);
       status('Couldn’t complete the answer');
+      if (mode !== 'ai') setUnreadAskAnswer(true);
       release();
     }
   } finally {
     clearTimeout(timer);
     if (job === task) {
       job = null;
-      if (leaseRequested && !signal.aborted && mode === 'ai' && providerSpec(profile?.provider).local) {
-        if (Number(profile?.idleUnloadSeconds) === IMMEDIATE_LOCAL_UNLOAD) {
+      if (leaseRequested && !signal.aborted && providerSpec(profile?.provider).local) {
+        if (mode !== 'ai' || Number(profile?.idleUnloadSeconds) === IMMEDIATE_LOCAL_UNLOAD) {
           release();
         } else {
           worker('model-idle').catch(() => {});
         }
       }
-      if (!success && !askInput.value && mode === 'ai') {
-        askInput.value = question;
+      const currentAskText = mode === 'ai' ? askInput.value : questionDraft;
+      if (!success && !currentAskText) {
         questionDraft = question;
-        resizeAskInput();
+        if (mode === 'ai') {
+          askInput.value = question;
+          resizeAskInput();
+        }
       }
       updateComposer();
     }

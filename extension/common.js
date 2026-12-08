@@ -635,7 +635,9 @@ globalThis.YTCT = (() => {
     const transcriptTruncated = captions.rows.length < captionRows.length;
     const material = [
       heading.rows.map((row) => row.text).join('\n'),
-      '## Comments\n' + comments.rows.map((row) => row.text).join('\n'),
+      comments.rows.length
+        ? '## Comments\n' + comments.rows.map((row) => row.text).join('\n')
+        : '## Comments\n(No comments available.)',
       truncated ? '[Some comments were omitted to fit the context window.]' : '',
       captions.rows.length ? '## Video transcript\n' + captions.rows.map((row) => row.text).join('\n') : '',
       transcriptTruncated ? '[Some transcript blocks were omitted to fit the context window.]' : '',

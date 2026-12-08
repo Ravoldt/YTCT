@@ -443,9 +443,10 @@ export class CommentsView {
     // Timestamp-only mode is the one place playback following is on by default.
     timestampOnly.addEventListener('change', () => {
       this.cancelAutoScrollAnimation();
+      this.saveModeScroll(timestampOnly.checked ? this.feedSort : 'timestamps');
       this.setFollow(timestampOnly.checked);
       this.updatePlayhead();
-      this.filter();
+      this.filter({ restoreState: this.modeScrollState.get(this.getViewMode()) || null });
     });
     follow.addEventListener('click', () => {
       if (!this.timestampOnly.checked) return;
@@ -837,6 +838,7 @@ export class CommentsView {
     this.fullThreads = new Set();
     this.completedReplyParents = new Set();
     this.loadingReplyParents = new Set();
+    this.modeScrollState = new Map();
     this.nodes = new Map();
     this.timestampOnly.checked = false;
     this.setFollow(false);
@@ -982,6 +984,16 @@ export class CommentsView {
     return this.timestampOnly.checked ? 'timestamps' : this.feedSort;
   }
 
+  saveModeScroll(mode = this.getViewMode()) {
+    if (!mode || !this.entry) return;
+    if (this.query.trim() || countActiveFilters(this.filters || defaultFilters()) > 0) return;
+    this.modeScrollState.set(mode, {
+      scrollTop: Math.max(0, Number(this.list?.scrollTop) || 0),
+      first: Math.max(0, Number(this.first) || 0),
+      last: Math.max(PAGE_SIZE, Number(this.last) || PAGE_SIZE),
+    });
+  }
+
   setViewMode(nextMode) {
     const normalized = nextMode === 'timestamps' && this.key.startsWith('video:')
       ? 'timestamps'
@@ -989,20 +1001,26 @@ export class CommentsView {
     const wantTs = normalized === 'timestamps';
     const nextFeed = wantTs ? this.feedSort : normalized;
     if (this.timestampOnly.checked === wantTs && this.feedSort === nextFeed) return;
+    const prevMode = this.getViewMode();
     this.cancelAutoScrollAnimation();
+    this.saveModeScroll(prevMode);
     this.timestampOnly.checked = wantTs;
     this.feedSort = nextFeed;
     this.setFollow(wantTs);
     this.updatePlayhead();
-    this.filter();
+    this.filter({ restoreState: this.modeScrollState.get(this.getViewMode()) || null });
   }
 
   setFeedSort(next) {
     const sort = next === 'newest' ? 'newest' : 'top';
     if (this.feedSort === sort) return;
+    const prevMode = this.getViewMode();
     this.cancelAutoScrollAnimation();
+    if (!this.timestampOnly.checked) this.saveModeScroll(prevMode);
     this.feedSort = sort;
-    this.filter();
+    this.filter({
+      restoreState: !this.timestampOnly.checked ? (this.modeScrollState.get(this.getViewMode()) || null) : null,
+    });
   }
 
   setQuery(query) {
@@ -1117,7 +1135,7 @@ export class CommentsView {
     this.lastHighlightedId = null;
   }
 
-  filter({ preserveScroll = false } = {}) {
+  filter({ preserveScroll = false, restoreState = null } = {}) {
     if (!preserveScroll) {
       this.cancelAutoScrollAnimation();
       this.clearHighlight();
@@ -1310,10 +1328,28 @@ export class CommentsView {
 
     const count = (!q && !timestamped && !hasFilters) ? this.records.length : matchedRecords;
     this.count.textContent = this.entry ? count.toLocaleString() : '';
+    const canRestore = !preserveScroll && !!restoreState && !q && !hasFilters;
     if (preserveScroll) {
       this.first = Math.max(0, Math.min(this.first, Math.max(0, this.visible.length - PAGE_SIZE)));
       this.last = Math.min(this.visible.length, Math.max(this.last, this.first + PAGE_SIZE));
       this.render(true);
+    } else if (canRestore) {
+      const savedFirst = Math.max(0, Number(restoreState.first) || 0);
+      const savedLast = Math.max(PAGE_SIZE, Number(restoreState.last) || PAGE_SIZE);
+      this.first = Math.max(0, Math.min(savedFirst, Math.max(0, this.visible.length - PAGE_SIZE)));
+      this.last = Math.min(this.visible.length, Math.max(savedLast, this.first + PAGE_SIZE));
+      this.filteredExpanded = new Map();
+      this.expandedStacks = new Set();
+      this.holdScroll();
+      this.render(false);
+      const rawTop = Math.max(0, Number(restoreState.scrollTop) || 0);
+      const scrollHeight = Number(this.list.scrollHeight) || 0;
+      const clientHeight = Number(this.list.clientHeight) || 0;
+      const hasLayout = scrollHeight > 0 || clientHeight > 0;
+      const targetTop = hasLayout ? Math.min(rawTop, Math.max(0, scrollHeight - clientHeight)) : rawTop;
+      this.holdScroll();
+      this.list.scrollTop = targetTop;
+      this.expectedScrollTop = this.list.scrollTop;
     } else {
       this.first = 0;
       this.last = PAGE_SIZE;

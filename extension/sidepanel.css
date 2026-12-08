@@ -352,7 +352,19 @@ footer { flex: 0 0 auto; display: flex; flex-direction: column; align-items: fle
 .footer-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
 .modes { display: inline-flex; min-width: 0; max-width: 100%; padding: 2px; border-radius: 18px; background: var(--surface); }
 .modes button { padding: 4px 9px; display: flex; gap: 5px; align-items: center; min-width: 0; border: 0; border-radius: 16px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; }
-#ai-mode { max-width: 195px; }
+#ai-mode { max-width: 195px; position: relative; }
+#ai-mode.has-unread::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface);
+  pointer-events: none;
+}
 #ai-mode-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modes svg, .modes .svg-icon { width: 16px; height: 16px; flex: 0 0 auto; }
 .modes button[aria-pressed="true"] { color: var(--ink); background: var(--page); }
