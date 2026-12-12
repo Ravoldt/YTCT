@@ -72,7 +72,9 @@ out/
 *.orig
 *.rej
 
-# Temprorary/helper files
+# Private fixtures and development files
 .dev
-tests
+/tests/*
+!/tests/extension.test.mjs
+!/tests/reliability.test.mjs
 
