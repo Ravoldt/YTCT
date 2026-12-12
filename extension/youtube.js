@@ -127,6 +127,7 @@
       lastGainAt: 0,
       statusText: 'idle',
       errors: [],
+      failedReplyParents: new Set(),
       incremental: false,
       knownTopIds: null,
       knownAllIds: null,
@@ -1208,6 +1209,7 @@
             outcome = await processEntry(cfg, job, entry, signal);
           } catch (err) {
             if (isPriorityReply && !signal.aborted && err?.message !== 'request budget reached') {
+              state.failedReplyParents.add(parentId);
               state.errors.push('Reply thread skipped: ' + (err?.message || err));
               state.seenTokens.add(entry.key);
               state.queuedKeys.delete(entry.key);
@@ -1273,6 +1275,7 @@
                   throw err;
                 }
                 // Single reply thread failure logs a warning and continues collecting remaining replies.
+                state.failedReplyParents.add(parentId);
                 state.errors.push('Reply thread skipped: ' + (err?.message || err));
                 state.seenTokens.add(next.key);
                 state.queuedKeys.delete(next.key);
@@ -1325,6 +1328,9 @@
       if (isCurrentCollection(job)) {
         state.running = false;
         state.phase = 'idle';
+        if (!stopReason && state.failedReplyParents.size) {
+          stopReason = 'Could not load replies for ' + state.failedReplyParents.size + ' thread(s). Refresh to retry.';
+        }
         const isEmpty = !stopReason && job.reason !== 'stopped' && state.comments.size === 0 && !state.incremental;
         const status = job.reason === 'stopped' ? 'stopped' : stopReason
           ? (state.comments.size ? 'partial' : 'error')
@@ -1350,7 +1356,10 @@
       return { status: 'partial', reason: 'additional continuations are queued', pendingPages };
     }
     const status = result.status === 'running' || result.status === 'idle' ? 'partial' : result.status;
-    return { ...result, status, pendingPages, limitReached: state.limitReached };
+    return {
+      ...result, status, pendingPages, limitReached: state.limitReached,
+      ...(state.failedReplyParents.size ? { failedReplyParents: [...state.failedReplyParents] } : {}),
+    };
   }
 
   function counts() {
@@ -1984,6 +1993,7 @@
     const deadline = setTimeout(() => controller.abort(new Error('time limit reached')), DEADLINE_MINUTES * 60000);
 
     const seenIds = new Set();
+    const failedReplyParents = new Set();
     const seenTokens = new Set();
     const queuedKeys = new Set();
     const topQueue = [];
@@ -2098,6 +2108,9 @@
             const data = await fetchRetry(cfg, jobItem.token, jobItem.endpoint);
             if (sourceKey() !== key) return;
             const parsed = parseMutations(data, jobItem.parent, false);
+            if (!parsed.length && !isEmptyReplyPage(data, jobItem.parent) && !continuationItems(data).length) {
+              throw new Error('Unexpected reply page');
+            }
             for (const r of parsed) {
               if (seenIds.has(r.id)) continue;
               seenIds.add(r.id);
@@ -2133,6 +2146,7 @@
             })(data, 0);
           } catch (err) {
             if (signal.aborted || err?.message === 'request budget reached') throw err;
+            failedReplyParents.add(jobItem.parent);
             errors.push('Reply thread skipped: ' + (err?.message || err));
           }
           if (localQueue.length) await paceDelay(40, signal);
@@ -2246,7 +2260,12 @@
         if (topQueue.length) await paceDelay(DELAY_MS, signal);
       }
       emitDirectProgress(true);
+      if (!stopReason && failedReplyParents.size) {
+        stopReason = 'Could not load replies for ' + failedReplyParents.size + ' thread(s).';
+      }
       return {
+        pendingPages: topQueue.length,
+        failedReplyParents: [...failedReplyParents],
         status: stopReason ? 'partial' : 'complete',
         reason: stopReason || 'continuations exhausted',
         tops,

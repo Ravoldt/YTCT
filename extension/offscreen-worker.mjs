@@ -89,8 +89,8 @@ export function exportStreamChunk({ streamId, text }) {
   return runOffscreen('export-stream-chunk', { streamId, text });
 }
 
-export function exportStreamFinish({ streamId }) {
-  return runOffscreen('export-stream-finish', { streamId });
+export function exportStreamFinish({ streamId, header = '' }) {
+  return runOffscreen('export-stream-finish', { streamId, header });
 }
 
 export function exportStreamAbort({ streamId }) {

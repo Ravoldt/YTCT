@@ -37,6 +37,7 @@ globalThis.YTCT = (() => {
 
   const settingsDefaults = Object.freeze({
     format: 'markdown', shareTranscript: false, autoCollect: false, contextWindow: 32768, debugOllama: false, cacheEnabled: false,
+    saveChatHistory: false, chatHistoryDays: 0,
     cacheDays: 7, cacheMB: 100, unusedCacheHours: 24, highlightBefore: 3, highlightAfter: 3, replyBatch: 10,
     fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false, excludeLiveTheater: false,
     commentSizeLimitMB: DEFAULT_COMMENT_LIMIT_MB, largeLimitWarned: false, oversizedCollectSort: 'top',

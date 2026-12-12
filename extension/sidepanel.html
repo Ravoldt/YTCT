@@ -150,7 +150,7 @@
           aria-label="Past answers and telemetry" aria-expanded="false" aria-controls="ask-history-panel">
           <span class="svg-icon icon-recents" aria-hidden="true"></span>
         </button>
-        <button id="clear-chat" class="pill" type="button" title="Clear this conversation">Clear chat</button>
+        <button id="clear-chat" class="pill" type="button" title="Start over and leave saved history intact">New chat</button>
       </div>
     </div>
     <div id="telemetry-strip" class="telemetry-strip" hidden>
@@ -348,6 +348,24 @@
         </fieldset>
         <fieldset>
           <legend>Assistant</legend>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-save-history">Save chat history on this device</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-save-history" popovertarget="tip-save-history" popovertargetaction="show" aria-label="About saving conversations">i</button>
+              <div id="tip-save-history" class="info-tip-pop" popover="hint" role="tooltip">Off by default. Saves up to 60 conversations with 40 turns each, including questions, answers, thoughts and telemetry. Applies to new or explicitly resumed chats. Turning it off preserves existing history.</div>
+            </span>
+            <input id="s-save-history" name="saveChatHistory" type="checkbox">
+          </div>
+          <label>Keep saved chats
+            <select name="chatHistoryDays" id="s-history-days">
+              <option value="0">No time limit</option>
+              <option value="1">1 day</option>
+              <option value="7">7 days</option>
+              <option value="30">30 days</option>
+              <option value="90">90 days</option>
+              <option value="365">365 days</option>
+            </select>
+          </label>
           <div class="setting-row">
             <span class="setting-label">
               <label for="s-share-transcript">Allow Ask to send the video transcript</label>
@@ -656,6 +674,21 @@
       </fieldset>
     </div>
     </div>
+  </dialog>
+
+  <dialog id="retry-dialog" aria-labelledby="retry-title">
+    <form method="dialog">
+      <h2 id="retry-title">Retry with another model</h2>
+      <p id="retry-question"></p>
+      <label>Model <select id="retry-profile" required></select></label>
+      <p id="retry-destination"></p>
+      <p>This switches your active profile and starts a new chat using the selected question and current source. Earlier answers stay out of the request.</p>
+      <p id="retry-unsaved" hidden>Saving is off. Switching will close the current chat and discard unsaved answers.</p>
+      <div class="button-row">
+        <button class="pill" value="cancel" formnovalidate>Cancel</button>
+        <button class="pill primary" value="send">Switch &amp; retry</button>
+      </div>
+    </form>
   </dialog>
 
   <script src="common.js"></script>

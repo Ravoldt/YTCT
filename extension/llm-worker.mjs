@@ -772,10 +772,15 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     result = await send();
   }
   if (result.status === 400 && (body.plugins || body.search_parameters || body.disable_search || body.web_search_options || body.tools)
+    && !/max_tokens|max_completion_tokens/i.test(result.raw)
     && /plugin|search_parameters|disable_search|web_search|google_search|deepseek_web_search|deepseek_read_url|tools|unknown field|unrecognized|not supported/i.test(result.raw)) {
+    // A retry may remove an optional tool, but must never remove an explicit opt-out.
+    if (body.disable_search === true || body.search_parameters?.mode === 'off') {
+      throw new Error('The provider rejected this request with web search disabled. No retry was sent without that restriction. '
+        + providerError(result.status, result.raw, profile, endpoint, key).message);
+    }
     delete body.plugins;
     delete body.search_parameters;
-    delete body.disable_search;
     delete body.web_search_options;
     delete body.tools;
     result = await send();
@@ -837,6 +842,10 @@ async function testChat(profile, key, signal) {
     stream: false,
     max_tokens: 16,
   };
+  if (!profile.allowWebSearch) {
+    if (profile.provider === 'perplexity') body.disable_search = true;
+    if (profile.provider === 'xai') body.search_parameters = { mode: 'off' };
+  }
   const headers = {
     Accept: 'application/json',
     'Content-Type': 'application/json',

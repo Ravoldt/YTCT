@@ -59,7 +59,8 @@
         transfer = { chunks: new Map(), avatars: Object.create(null) };
         pendingTransfers.set(message.transferId, transfer);
       }
-      transfer.chunks.set(Number(message.index) || 0, message.comments);
+      if (message.index !== transfer.chunks.size || !message.comments.length) transfer.invalid = true;
+      transfer.chunks.set(message.index, message.comments);
       return;
     }
     if (message.event === 'finalize-avatars' && typeof message.transferId === 'string' && message.avatars && typeof message.avatars === 'object') {
@@ -514,7 +515,11 @@
         throw new Error(result?.reason || 'YouTube returned no comments.');
       }
       current.streamState = null;
-      const orderedIndices = transfer ? [...transfer.chunks.keys()].sort((a, b) => a - b) : [];
+      const orderedIndices = transfer ? [...transfer.chunks.keys()] : [];
+      if (transfer?.invalid || orderedIndices.length !== meta.totalChunks ||
+          orderedIndices.reduce((n, i) => n + transfer.chunks.get(i).length, 0) !== meta.totalComments) {
+        throw new Error('Incomplete export transfer. Please collect again.');
+      }
       if (incremental) {
         const deltaComments = [];
         for (const idx of orderedIndices) {
@@ -531,48 +536,33 @@
       }
       const m = meta.metadata || {};
       const stem = sanitizeName([m.channel, m.title, stamp(new Date(meta.startedAt || Date.now()))].filter(Boolean).join(' '), 180).replace(/\s+/g, '_');
-      // Stream 5,000-comment chunks straight into shared IndexedDB via background.mjs so neither
-      // content.js nor any single IPC message retains the full comment array.
-      for (const idx of orderedIndices) {
-        const slice = transfer.chunks.get(idx);
-        transfer.chunks.delete(idx);
-        if (!Array.isArray(slice) || !slice.length) continue;
-        await worker({
-          type: 'tab-handoff-chunk',
-          key: current.key,
-          pageId: current.pageId,
-          transferId,
-          index: idx,
-          comments: slice,
-        });
-      }
-      if (transfer) {
-        const avEntries = Object.entries(transfer.avatars);
-        transfer.avatars = Object.create(null);
+      const identity = { key: current.key, pageId: current.pageId, transferId };
+      let fin;
+      try {
+        for (const index of orderedIndices) {
+          const comments = transfer.chunks.get(index);
+          transfer.chunks.delete(index);
+          await worker({ type: 'tab-handoff-chunk', ...identity, index, comments });
+        }
+        const avEntries = Object.entries(transfer?.avatars || {});
         for (let i = 0; i < avEntries.length; i += 10000) {
           await worker({
-            type: 'tab-handoff-avatars',
-            key: current.key,
-            pageId: current.pageId,
-            transferId,
+            type: 'tab-handoff-avatars', ...identity,
             avatars: Object.fromEntries(avEntries.slice(i, i + 10000)),
           });
         }
+        fin = await worker({ type: 'tab-handoff-finish', ...identity, stem, meta });
+      } catch (error) {
+        await worker({ type: 'tab-handoff-abort', ...identity }).catch(() => {});
+        throw error;
       }
-      const fin = await worker({
-        type: 'tab-handoff-finish',
-        key: current.key,
-        pageId: current.pageId,
-        transferId,
-        stem,
-        meta,
-      });
       if (source !== current) return null;
       current.hasStoredExport = true;
       current.storedExportedAt = meta.exportedAt || '';
       current.storedComplete = meta.collection?.status === 'complete' && !meta.collection?.limitReached;
       sendAll({
         event: 'export-ready',
+        storageKey: fin.storageKey,
         key: current.key,
         pageId: current.pageId,
         exportedAt: meta.exportedAt || '',
@@ -611,6 +601,7 @@
       let streamId = '';
       let format = 'markdown';
       let wroteAnyJson = false;
+      let exportMeta;
       let aborted = false;
       let writeChain = Promise.resolve();
       let streamError = null;
@@ -627,6 +618,7 @@
       const handle = {
         onMeta(meta) {
           queueWrite(async () => {
+            exportMeta = meta;
             const m = meta?.metadata || {};
             const stem = sanitizeName([m.channel, m.title, stamp(new Date(meta?.startedAt || Date.now()))].filter(Boolean).join(' '), 180).replace(/\s+/g, '_');
             const started = await worker({
@@ -650,19 +642,6 @@
                 type: 'direct-export-chunk',
                 streamId,
                 text: open.slice(0, -2) + ',\n  "comments": [\n',
-              });
-            } else {
-              await worker({
-                type: 'direct-export-chunk',
-                streamId,
-                text: formatMarkdownHeader({
-                  source: meta.source || location.href,
-                  metadata: m,
-                  exportedAt: meta.exportedAt || new Date().toISOString(),
-                  reportedCount: meta.reportedCount || 0,
-                  collection: { status: 'complete', reason: 'streamed direct export' },
-                  stats: { requests: 0, errors: [] },
-                }, null) + '\n',
               });
             }
           });
@@ -727,23 +706,33 @@
         await writeChain;
         if (streamError) throw streamError;
         if (!streamId) throw new Error('YouTube returned no comments to export.');
+        const collection = {
+          status: summary.status === 'complete' ? 'complete' : 'partial',
+          reason: summary.reason || 'streamed direct export',
+          pendingPages: summary.pendingPages || 0,
+          failedReplyParents: summary.failedReplyParents || [],
+          limitReached: false,
+        };
+        const stats = {
+          requests: summary.requests || 0, attempts: summary.attempts || 0,
+          sort: summary.sort || '', errors: summary.errors || [],
+        };
+        let header = '';
         if (format === 'json') {
-          const footer = '\n  ],\n  "collection": ' + JSON.stringify({
-            status: summary.status || 'complete',
-            reason: summary.reason || 'continuations exhausted',
-            pendingPages: 0,
-            limitReached: false,
-          }) + ',\n  "stats": ' + JSON.stringify({
-            requests: summary.requests || 0,
-            attempts: summary.attempts || 0,
-            sort: summary.sort || '',
-            errors: summary.errors || [],
-          }) + '\n}\n';
+          const footer = '\n  ],\n  "collection": ' + JSON.stringify(collection)
+            + ',\n  "stats": ' + JSON.stringify(stats) + '\n}\n';
           await worker({ type: 'direct-export-chunk', streamId, text: footer });
+        } else {
+          // Prepend only after all continuations have resolved. Body fragments stay streamed.
+          header = formatMarkdownHeader({ ...exportMeta, collection, stats,
+            reportedCount: summary.reportedCount || exportMeta.reportedCount }) + '\n';
         }
         const sid = streamId;
         streamId = '';
-        await worker({ type: 'direct-export-finish', streamId: sid });
+        await worker({ type: 'direct-export-finish', streamId: sid, header });
+        if (collection.status === 'partial') {
+          sendAll({ event: 'notice', key: current.key, pageId: current.pageId, text: 'Partial export. ' + collection.reason });
+        }
         return { ok: true, count: (summary.tops || 0) + (summary.replies || 0), status: summary.status };
       } catch (err) {
         handle.abort();

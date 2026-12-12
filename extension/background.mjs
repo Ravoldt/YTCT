@@ -4,11 +4,11 @@ import { connectLoopback, hasOllamaAccess, relayLoopback, teardownLoopback } fro
 import {
   connectOffscreen, exportStreamAbort, exportStreamChunk, exportStreamFinish, exportStreamStart, saveDownload,
 } from './offscreen-worker.mjs';
-import { normalizeComment, normalizeEntry, normalizeMetadata, sanitizeAvatars } from './export-entry.mjs';
+import { normalizeCollection, normalizeComment, normalizeEntry, normalizeMetadata, sanitizeAvatars } from './export-entry.mjs';
 import {
-  CHUNK_SIZE, clearAllExports, deleteEphemeralForTab, deleteExport, finalizeChunkedWrite, getExportAvatars,
+  CHUNK_SIZE, beginExportWrite, clearAllExports, deleteEphemeralForTab, deleteExport, finalizeChunkedWrite, getExportAvatars,
   getExportChunk, getExportMeta, hasIndexedDb, listExportMetas, putExportChunked, readExportEntry,
-  writeExportAvatars, writeExportChunk,
+  publishExport, sweepUnownedData, writeExportAvatars, writeExportChunk,
 } from './export-store.mjs';
 import {
   activateLlmProfile, activeLocalProfile, activeOllamaModel, connectLlmChat, deleteLlmProfile,
@@ -93,6 +93,8 @@ function normalizeSettings(raw = {}) {
   return {
     format: s.format === 'json' ? 'json' : 'markdown',
     shareTranscript: s.shareTranscript === true,
+    saveChatHistory: s.saveChatHistory === true,
+    chatHistoryDays: [1, 7, 30, 90, 365].includes(Number(s.chatHistoryDays)) ? Number(s.chatHistoryDays) : 0,
     autoCollect: s.autoCollect === true,
     cacheEnabled: s.cacheEnabled === true,
     debugOllama: !!s.debugOllama,
@@ -345,41 +347,107 @@ function sanitizeAskConversation(raw, index = 0) {
     title: String(raw.title || '').trim().slice(0, 200),
     createdAt,
     updatedAt,
+    destination: typeof raw.destination === 'string' && raw.destination.length <= 2048 ? raw.destination : '',
     shareTranscript: raw.shareTranscript === true,
     turns,
   };
 }
 
-async function askHistoryAction(message) {
-  const stored = (await chrome.storage.local.get('askHistory')).askHistory;
-  let list = Array.isArray(stored) ? stored.map((c, i) => sanitizeAskConversation(c, i)).filter(Boolean) : [];
-  if (message.action === 'save' && message.conversation) {
-    const clean = sanitizeAskConversation(message.conversation, list.length);
-    if (!clean) return list;
-    const idx = list.findIndex((c) => c.id === clean.id);
-    if (idx >= 0) list[idx] = clean;
-    else list.unshift(clean);
-    list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    list = list.slice(0, 60);
+// Run all changes through cacheTask. Removing a session invalidates any
+// outstanding answer so that it cannot recreate the conversation later.
+async function dropChatSessions(matches) {
+  const entries = Object.entries(await chrome.storage.session.get(null))
+    .filter(([k, chat]) => k.startsWith('chat:') && chat && matches(chat));
+  if (entries.length) await chrome.storage.session.remove(entries.map(([key]) => key));
+}
+
+async function storedConversations(settings) {
+  const { askHistory } = await chrome.storage.local.get('askHistory');
+  if (!Array.isArray(askHistory)) return [];
+  const cutoff = settings.chatHistoryDays ? Date.now() - settings.chatHistoryDays * 24 * hour : 0;
+  const saved = askHistory.map(sanitizeAskConversation).filter(Boolean);
+  const list = saved.filter((chat) => chat.updatedAt >= cutoff).sort((a, b) => b.updatedAt - a.updatedAt);
+  if (list.length !== askHistory.length) {
+    const expired = new Set(saved.filter((chat) => chat.updatedAt < cutoff).map((chat) => chat.id));
+    await dropChatSessions((chat) => expired.has(chat.id));
     await chrome.storage.local.set({ askHistory: list });
-    return list;
   }
-  if (message.action === 'delete' && typeof message.id === 'string') {
-    list = list.filter((c) => c.id !== message.id);
-    await chrome.storage.local.set({ askHistory: list });
-    return list;
-  }
-  if (message.action === 'clear') {
-    if (typeof message.key === 'string' && message.key) {
-      list = list.filter((c) => c.key !== message.key);
-    } else {
-      list = [];
-    }
-    await chrome.storage.local.set({ askHistory: list });
-    return list;
-  }
-  list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return list;
+}
+
+async function askHistoryAction(message, tabId) {
+  const { action, id, key, destination, pageId } = message;
+  const sessionKey = 'chat:' + tabId;
+  if (action === 'new') {
+    const existing = await sessionValue(sessionKey, null);
+    if (existing?.pageId === pageId && existing.id === id) await chrome.storage.session.remove(sessionKey);
+    return;
+  }
+  const settings = normalizeSettings((await chrome.storage.local.get('settings')).settings);
+  if (action === 'delete' || action === 'clear' || action === 'list') {
+    const list = await storedConversations(settings);
+    if (action === 'list') return list;
+    const matches = (chat) => action === 'delete' ? chat.id === id : (!key || chat.key === key);
+    const remaining = list.filter((chat) => !matches(chat));
+    await dropChatSessions(matches);
+    await chrome.storage.local.set({ askHistory: remaining });
+    return remaining;
+  }
+  const visit = (await sessionValue('visits', {}))[tabId];
+  if (!isMediaSource(key) || visit?.key !== key || visit.pageId !== pageId) {
+    throw new Error('The YouTube page changed. Reopen the panel.');
+  }
+  if (action === 'restore') {
+    if (settings.chatHistoryDays) await storedConversations(settings);
+    const saved = await sessionValue(sessionKey, null);
+    if (!saved || saved.key !== key || saved.pageId !== pageId) return null;
+    if (!saved.id || !destination || saved.destination !== destination) {
+      await chrome.storage.session.remove(sessionKey);
+      return null;
+    }
+    return saved;
+  }
+  if (action === 'resume') {
+    const list = await storedConversations(settings);
+    const source = list.find((chat) => chat.id === id && chat.key === key);
+    if (!source || !destination) throw new Error('Select a model and a saved conversation.');
+    const copy = !source.destination || source.destination !== destination;
+    if (copy && message.copyFrom !== source.destination) throw new Error('Confirm the change of model first.');
+    const chat = {
+      ...source, destination, pageId, archive: settings.saveChatHistory,
+      ...(copy ? { id: crypto.randomUUID(), createdAt: Date.now() } : {}),
+    };
+    await chrome.storage.session.set({ [sessionKey]: chat });
+    return chat;
+  }
+  if (action === 'begin' && message.fresh && destination && id) {
+    const chat = { key, pageId, id, destination, archive: settings.saveChatHistory, turns: [] };
+    await chrome.storage.session.set({ [sessionKey]: chat });
+    return true;
+  }
+  if (action === 'begin' && settings.chatHistoryDays) await storedConversations(settings);
+  const chat = await sessionValue(sessionKey, null);
+  if (!destination || !chat || chat.id !== id || chat.key !== key || chat.pageId !== pageId || chat.destination !== destination) {
+    return false;
+  }
+  if (action === 'begin') return true;
+  if (action !== 'save') throw new Error('Unknown chat action.');
+  const clean = sanitizeAskConversation(message.conversation);
+  if (!clean || clean.id !== id || clean.key !== key || clean.destination !== destination) return false;
+  const archive = chat.archive && settings.saveChatHistory;
+  if (archive) {
+    const list = await storedConversations(settings);
+    if (!(await sessionValue(sessionKey, null))) return false;
+    const next = [clean, ...list.filter((c) => c.id !== id)];
+    if (next.length > 60) {
+      const evicted = new Set(next.slice(60).map((c) => c.id));
+      await dropChatSessions((c) => evicted.has(c.id));
+    }
+    await chrome.storage.local.set({ askHistory: next.slice(0, 60) });
+  }
+  // A single turn list suffices to rebuild the UI and the request history.
+  await chrome.storage.session.set({ [sessionKey]: { ...clean, pageId, archive } });
+  return true;
 }
 
 async function searchPresetsAction(message) {
@@ -449,10 +517,12 @@ async function removeOrphanedExports(index, visits = null) {
   if (keys.length) await chrome.storage.local.remove(keys);
   if (hasIndexedDb()) {
     const metas = await listExportMetas().catch(() => []);
-    const activeTabs = visits ? new Set(Object.keys(visits).map(Number)) : null;
     for (const meta of metas) {
-      if (meta.ephemeral) {
-        if (activeTabs && (!meta.tabId || !activeTabs.has(meta.tabId))) {
+      if (meta.pending || meta.ephemeral) {
+        const visit = visits?.[meta.tabId];
+        const stale = meta.pending && Date.now() - meta.savedAt > 10 * 60_000;
+        if (!visit || visit.pageId !== meta.pageId || stale) {
+          for (const [id, h] of tabHandoffs) if (h.generation === meta.key) tabHandoffs.delete(id);
           await deleteExport(meta.key).catch(() => {});
         }
       } else if (!Object.hasOwn(index, meta.key)) {
@@ -460,6 +530,53 @@ async function removeOrphanedExports(index, visits = null) {
       }
     }
   }
+}
+
+function temporaryKey(tabId, pageId, key) {
+  return 'temporary:' + tabId + ':' + pageId + ':' + key;
+}
+
+async function findExport(key, tabId, pageId, allowSaved, explicit) {
+  if (!hasIndexedDb()) return null;
+  if (!explicit) {
+    const storageKey = temporaryKey(tabId, pageId, key);
+    const temp = await getExportMeta(storageKey);
+    if (temp?.ephemeral && temp.tabId === tabId && temp.pageId === pageId) {
+      return { location: 'idb', storageKey, ephemeral: true };
+    }
+  }
+  if (allowSaved) {
+    const meta = await getExportMeta(key);
+    if (meta && !meta.ephemeral) return { location: 'idb', storageKey: key, ephemeral: false };
+  }
+  return null;
+}
+
+async function registerExport(generation, key, tabId, pageId, { settings, visits, index }, common) {
+  const row = await getExportMeta(generation);
+  if (!row?.pending || !row.ready || row.sourceKey !== key || row.tabId !== tabId || row.pageId !== pageId) {
+    throw new Error('No completed export for this page.');
+  }
+  const { bytes } = row;
+  const saved = settings.cacheEnabled && bytes <= common.limit;
+  const temp = temporaryKey(tabId, pageId, key);
+  const storageKey = saved ? key : temp;
+  await publishExport(generation, storageKey, !saved);
+  if (!saved) {
+    if (common.removed.length) await persistCache(index, common.removed);
+    return {
+      saved, storageKey, ephemeral: true, bytes,
+      ...(settings.cacheEnabled ? { reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' } : {}),
+    };
+  }
+  index[key] = {
+    savedAt: Date.now(), pageId, used: visits[tabId].used, bytes,
+    status: row.snapshotMeta?.collection?.status || 'imported',
+  };
+  const result = prune(index, settings, visits, key);
+  await persistCache(index, [...common.removed, ...result.removed].filter((item) => item !== entryKey(key)));
+  await deleteExport(temp);
+  return { saved, storageKey, bytes };
 }
 
 async function setVisit(tabId, key, pageId = '') {
@@ -472,12 +589,10 @@ async function setVisit(tabId, key, pageId = '') {
     index[prior.key].leftAt = Date.now();
   }
   await chrome.storage.session.set({ visits });
-  if (prior && (prior.pageId !== pageId || prior.key !== key)) {
+  if (!isMediaSource(key) || (prior && (prior.pageId !== pageId || prior.key !== key))) {
     await chrome.storage.session.remove('chat:' + tabId);
-    if (hasIndexedDb()) await deleteEphemeralForTab(tabId, isMediaSource(key) ? key : '').catch(() => {});
-  }
-  if (!isMediaSource(key) && hasIndexedDb()) {
-    await deleteEphemeralForTab(tabId, '').catch(() => {});
+    for (const [id, h] of tabHandoffs) if (h.tabId === tabId) tabHandoffs.delete(id);
+    if (hasIndexedDb()) await deleteEphemeralForTab(tabId);
   }
   await persistCache(index, removed);
   const hasSaved = settings.cacheEnabled === true && isMediaSource(key) && !!index[key];
@@ -515,7 +630,7 @@ async function streamCachedDownload(key, format) {
       return true;
     }
     if (format === 'json') {
-      const avatarsRaw = meta.hasAvatars ? await getExportAvatars(key) : null;
+      const avatarsRaw = meta.hasAvatars ? await getExportAvatars(key, meta) : null;
       const expandedAvatars = avatarsRaw ? Object.fromEntries(
         Object.entries(avatarsRaw).map(([cid, comp]) => [cid, YTCT.expandAvatarUrl(comp)]).filter(([, u]) => !!u),
       ) : null;
@@ -531,16 +646,17 @@ async function streamCachedDownload(key, format) {
       };
       const openJson = JSON.stringify(prefixObj, null, 2);
       await exportStreamChunk({ streamId, text: openJson.slice(0, -2) + ',\n  "comments": [\n' });
-      let wroteAny = false;
+      let written = 0;
       for (let i = 0; i < (meta.chunkCount || 0); i++) {
-        const chunk = await getExportChunk(key, i);
-        const rows = Array.isArray(chunk?.comments) ? chunk.comments : [];
+        const chunk = await getExportChunk(key, i, meta);
+        if (!Array.isArray(chunk?.comments)) throw new Error('Export changed or is incomplete. Please reload it.');
+        const rows = chunk.comments;
         let buf = '';
         for (const raw of rows) {
           const c = YTCT.unpackComment(raw);
           if (!c) continue;
-          buf += (wroteAny ? ',\n' : '') + '    ' + JSON.stringify(c);
-          wroteAny = true;
+          buf += (written ? ',\n' : '') + '    ' + JSON.stringify(c);
+          written++;
           if (buf.length >= 256 * 1024) {
             await exportStreamChunk({ streamId, text: buf });
             buf = '';
@@ -548,12 +664,13 @@ async function streamCachedDownload(key, format) {
         }
         if (buf) await exportStreamChunk({ streamId, text: buf });
       }
+      if (written !== meta.totalComments) throw new Error('Incomplete export. Please collect again.');
       await exportStreamChunk({ streamId, text: '\n  ]\n}\n' });
       await exportStreamFinish({ streamId });
       return true;
     }
     // Markdown from IndexedDB: read unpacked comments without avatars, format threads in small text chunks.
-    const entry = await readExportEntry(key, { includeAvatars: false });
+    const entry = await readExportEntry(key, { includeAvatars: false, meta });
     if (!entry?.snapshot) {
       await exportStreamAbort({ streamId });
       return false;
@@ -596,6 +713,79 @@ async function streamCachedDownload(key, format) {
   }
 }
 
+async function handleHandoff(message, tabId) {
+  const { key, pageId, transferId, index: chunkIdx, comments, stem, meta } = message;
+  if (!transferId || typeof transferId !== 'string' || transferId.length > 80) throw new Error('Invalid transfer ID.');
+  const id = tabId + ':' + transferId;
+  let handoff = tabHandoffs.get(id);
+  if (handoff && (handoff.key !== key || handoff.pageId !== pageId)) throw new Error('The YouTube source changed.');
+  if (message.type === 'tab-handoff-abort') {
+    tabHandoffs.delete(id);
+    if (handoff) await deleteExport(handoff.generation);
+    return;
+  }
+  try {
+    const cache = await cacheState();
+    const { index, visits, settings } = cache;
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.incognito || sourceKey(tab.url) !== key || visits[tabId]?.key !== key || visits[tabId].pageId !== pageId) {
+      throw new Error('The YouTube source changed.');
+    }
+    if (!handoff) {
+      if (message.type !== 'tab-handoff-chunk' || chunkIdx !== 0) throw new Error('Missing export transfer. Please collect again.');
+      const generation = await beginExportWrite(key, { tabId, pageId });
+      handoff = { tabId, key, pageId, generation, totalComments: 0, avatars: Object.create(null) };
+      tabHandoffs.set(id, handoff);
+    }
+    const maxComments = YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB);
+    if (message.type === 'tab-handoff-chunk') {
+      if (!Array.isArray(comments) || !comments.length || comments.length > CHUNK_SIZE ||
+          handoff.totalComments + comments.length > maxComments) throw new Error('Invalid comment chunk.');
+      const packed = comments.map((raw) => {
+        const clean = normalizeComment(raw, handoff.avatars);
+        const item = clean && YTCT.packComment(clean, handoff.avatars);
+        if (!item) throw new Error('Invalid comment in export.');
+        return item;
+      });
+      await writeExportChunk(handoff.generation, chunkIdx, packed);
+      handoff.totalComments += packed.length;
+      return { stored: packed.length };
+    }
+    if (message.type === 'tab-handoff-avatars') {
+      const clean = sanitizeAvatars(message.avatars, maxComments);
+      if (clean) Object.assign(handoff.avatars, clean);
+      return { count: Object.keys(handoff.avatars).length };
+    }
+    if (!meta || !meta.totalComments) throw new Error('Missing export metadata.');
+    await writeExportAvatars(handoff.generation, sanitizeAvatars(handoff.avatars, maxComments));
+    const snapshotMeta = {
+      source: YTCT.sourceLink(key).href,
+      metadata: normalizeMetadata(meta.metadata || {}, key),
+      exportedAt: String(meta.exportedAt || new Date().toISOString()).slice(0, 64),
+      startedAt: meta.startedAt ? String(meta.startedAt).slice(0, 64) : null,
+      reportedCount: Math.max(0, Math.floor(Number(meta.reportedCount) || 0)),
+      collection: normalizeCollection(meta.collection, meta.stats),
+      stats: {
+        requests: Math.max(0, Math.floor(Number(meta.stats?.requests) || 0)),
+        attempts: Math.max(0, Math.floor(Number(meta.stats?.attempts) || 0)),
+        sort: String(meta.stats?.sort || '').slice(0, 128),
+        errors: Array.isArray(meta.stats?.errors) ? meta.stats.errors.slice(0, 20).map((e) => String(e).slice(0, 512)) : [],
+      },
+    };
+    await finalizeChunkedWrite(handoff.generation, {
+      stem: YTCT.sanitizeName(String(stem || ''), 180), snapshotMeta,
+      totalComments: meta.totalComments, chunkCount: meta.totalChunks,
+    });
+    const result = await registerExport(handoff.generation, key, tabId, pageId, cache, prune(index, settings, visits));
+    tabHandoffs.delete(id);
+    return result;
+  } catch (error) {
+    tabHandoffs.delete(id);
+    if (handoff) await deleteExport(handoff.generation).catch(() => {});
+    throw error;
+  }
+}
+
 async function cacheAction(message, tabId) {
   const { index, visits, settings } = await cacheState();
   const key = message.key;
@@ -605,6 +795,13 @@ async function cacheAction(message, tabId) {
       const saved = normalizeSettings(message.values);
       const result = prune(index, saved, visits);
       await persistCache(index, [...common.removed, ...result.removed], { settings: saved });
+      if (saved.chatHistoryDays !== settings.chatHistoryDays) await storedConversations(saved);
+      if (settings.saveChatHistory && !saved.saveChatHistory) {
+        const entries = Object.entries(await chrome.storage.session.get(null))
+          .filter(([k, chat]) => k.startsWith('chat:') && chat?.archive);
+        if (entries.length) await chrome.storage.session.set(Object.fromEntries(
+          entries.map(([k, chat]) => [k, { ...chat, archive: false }])));
+      }
       for (const visitedTabId of Object.keys(visits)) {
         const numericId = Number(visitedTabId);
         if (Number.isInteger(numericId) && numericId > 0) {
@@ -624,72 +821,33 @@ async function cacheAction(message, tabId) {
   }
   if (message.type === 'clear-cache') {
     await removeOrphanedExports({}, visits);
-    if (hasIndexedDb()) await clearAllExports().catch(() => {});
+    tabHandoffs.clear();
+    if (hasIndexedDb()) await clearAllExports();
     await persistCache({}, []);
     return;
   }
   if (!isMediaSource(key) || visits[tabId]?.key !== key || visits[tabId].pageId !== message.pageId) {
     throw new Error('The YouTube source changed. Reopen the side panel.');
   }
-  if (message.type === 'cache-check') {
+  if (message.type === 'cache-check' || message.type === 'read-cache') {
     if (common.removed.length) await persistCache(index, common.removed);
+    const check = message.type === 'cache-check';
     const hasPersistent = !!index[key] && (message.explicit || settings.cacheEnabled);
-    if (hasIndexedDb()) {
-      const idbMeta = await getExportMeta(key).catch(() => null);
-      if (idbMeta) {
-        if (hasPersistent && !idbMeta.ephemeral) return { location: 'idb', ephemeral: false };
-        if (idbMeta.ephemeral && idbMeta.tabId === tabId && idbMeta.pageId === message.pageId) {
-          return { location: 'idb', ephemeral: true };
-        }
-        if (hasPersistent) return { location: 'idb', ephemeral: false };
-      }
-    }
-    if (!hasPersistent) return { location: 'none', ephemeral: false };
-    // Migrate legacy chrome.storage.local export into IndexedDB seamlessly.
-    const legacy = (await chrome.storage.local.get(entryKey(key)))[entryKey(key)];
-    if (!legacy) return { location: 'none', ephemeral: false };
+    const found = await findExport(key, tabId, message.pageId, hasPersistent, message.explicit);
+    if (found) return check ? found : readExportEntry(found.storageKey, { includeAvatars: false });
+    const legacy = hasPersistent && (await chrome.storage.local.get(entryKey(key)))[entryKey(key)];
+    if (!legacy) return check ? { location: 'none', ephemeral: false } : null;
     const clean = normalizeEntry(key, legacy, { maxLimitMB: settings.commentSizeLimitMB, skipSizeCheck: true });
+    if (!check) return clean;
     if (hasIndexedDb()) {
-      await putExportChunked(key, clean, { ephemeral: false, tabId, pageId: message.pageId });
-      await chrome.storage.local.remove(entryKey(key)).catch(() => {});
-      return { location: 'idb', ephemeral: false };
+      await putExportChunked(key, clean, { tabId, pageId: message.pageId });
+      await chrome.storage.local.remove(entryKey(key));
+      return { location: 'idb', storageKey: key, ephemeral: false };
     }
     return { location: 'legacy', entry: clean };
   }
   if (message.type === 'cache-register') {
-    const bytes = Math.max(0, Math.floor(Number(message.bytes) || 0));
-    const status = typeof message.status === 'string' ? message.status.slice(0, 32) : 'imported';
-    if (!settings.cacheEnabled) {
-      if (common.removed.length) await persistCache(index, common.removed);
-      return { saved: false };
-    }
-    if (bytes > common.limit) {
-      if (common.removed.length) await persistCache(index, common.removed);
-      return { saved: false, reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' };
-    }
-    index[key] = {
-      savedAt: Date.now(),
-      pageId: message.pageId,
-      used: visits[tabId].used,
-      bytes,
-      status,
-    };
-    const result = prune(index, settings, visits, key);
-    await persistCache(index, [...common.removed, ...result.removed].filter((removed) => removed !== entryKey(key)));
-    return { saved: true };
-  }
-  if (message.type === 'read-cache') {
-    if (common.removed.length) await persistCache(index, common.removed);
-    const hasPersistent = !!index[key] && (message.explicit || settings.cacheEnabled);
-    if (hasIndexedDb()) {
-      const idbMeta = await getExportMeta(key).catch(() => null);
-      if (idbMeta && (hasPersistent || (idbMeta.ephemeral && idbMeta.tabId === tabId && idbMeta.pageId === message.pageId))) {
-        return readExportEntry(key, { includeAvatars: false });
-      }
-    }
-    if (!hasPersistent) return null;
-    const entry = (await chrome.storage.local.get(entryKey(key)))[entryKey(key)];
-    return entry ? normalizeEntry(key, entry, { maxLimitMB: settings.commentSizeLimitMB, skipSizeCheck: true }) : null;
+    return registerExport(message.generation, key, tabId, message.pageId, { settings, visits, index }, common);
   }
   if (message.type === 'mark-used') {
     visits[tabId].used = true;
@@ -701,29 +859,13 @@ async function cacheAction(message, tabId) {
   if (message.type !== 'write-cache') throw new Error('Unknown extension action.');
   const entry = normalizeEntry(key, message.entry, { maxLimitMB: settings.commentSizeLimitMB });
   if (hasIndexedDb()) {
-    const stored = await putExportChunked(key, entry, {
-      ephemeral: !settings.cacheEnabled,
-      tabId,
-      pageId: message.pageId,
-    });
-    if (!settings.cacheEnabled) {
-      if (common.removed.length) await persistCache(index, common.removed);
-      return { saved: false };
+    const { generation } = await putExportChunked(key, entry, { defer: true, tabId, pageId: message.pageId });
+    try {
+      return await registerExport(generation, key, tabId, message.pageId, { settings, visits, index }, common);
+    } catch (error) {
+      await deleteExport(generation).catch(() => {});
+      throw error;
     }
-    if (stored.bytes > common.limit) {
-      if (common.removed.length) await persistCache(index, common.removed);
-      return { saved: false, reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' };
-    }
-    index[key] = {
-      savedAt: Date.now(),
-      pageId: message.pageId,
-      used: visits[tabId].used,
-      bytes: stored.bytes,
-      status: entry.snapshot?.collection?.status || 'imported',
-    };
-    const result = prune(index, settings, visits, key);
-    await persistCache(index, [...common.removed, ...result.removed].filter((removed) => removed !== entryKey(key)));
-    return { saved: true };
   }
   if (!settings.cacheEnabled) {
     if (common.removed.length) await persistCache(index, common.removed);
@@ -930,135 +1072,12 @@ async function handle(message, sender) {
     case 'clear-cache':
       if (!panelTab) throw new Error('Open the side panel to manage exports.');
       return cacheTask(() => cacheAction(message, tabId));
-    case 'tab-handoff-chunk': {
+    case 'tab-handoff-chunk':
+    case 'tab-handoff-avatars':
+    case 'tab-handoff-finish':
+    case 'tab-handoff-abort':
       if (!contentTab) throw new Error('Unsupported handoff.');
-      return cacheTask(async () => {
-        const { key, pageId, transferId, index: chunkIdx, comments } = message;
-        const { visits, settings } = await cacheState();
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.incognito || sourceKey(tab.url) !== key || visits[tabId]?.key !== key || visits[tabId].pageId !== pageId) {
-          throw new Error('The YouTube source changed.');
-        }
-        if (!Array.isArray(comments) || comments.length > CHUNK_SIZE + 500 || !Number.isInteger(chunkIdx) || chunkIdx < 0) {
-          throw new Error('Invalid comment chunk.');
-        }
-        const stateKey = tabId + ':' + String(transferId || '');
-        let handoff = tabHandoffs.get(stateKey);
-        if (!handoff) {
-          handoff = { tabId, key, pageId, bytes: 0, totalComments: 0, chunkCount: 0, avatars: Object.create(null) };
-          tabHandoffs.set(stateKey, handoff);
-        }
-        const maxComments = YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB);
-        const packed = [];
-        for (const raw of comments) {
-          if (handoff.totalComments >= maxComments) break;
-          const clean = normalizeComment(raw, handoff.avatars);
-          if (!clean) continue;
-          const p = YTCT.packComment(clean, handoff.avatars);
-          if (p) {
-            packed.push(p);
-            handoff.totalComments++;
-          }
-        }
-        if (hasIndexedDb()) {
-          const res = await writeExportChunk(key, chunkIdx, packed);
-          handoff.bytes += res.bytes;
-          handoff.chunkCount = Math.max(handoff.chunkCount, chunkIdx + 1);
-        }
-        return { stored: packed.length };
-      });
-    }
-    case 'tab-handoff-avatars': {
-      if (!contentTab) throw new Error('Unsupported handoff.');
-      return cacheTask(async () => {
-        const { key, pageId, transferId, avatars } = message;
-        const { visits, settings } = await cacheState();
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.incognito || sourceKey(tab.url) !== key || visits[tabId]?.key !== key || visits[tabId].pageId !== pageId) {
-          throw new Error('The YouTube source changed.');
-        }
-        const stateKey = tabId + ':' + String(transferId || '');
-        let handoff = tabHandoffs.get(stateKey);
-        if (!handoff) {
-          handoff = { tabId, key, pageId, bytes: 0, totalComments: 0, chunkCount: 0, avatars: Object.create(null) };
-          tabHandoffs.set(stateKey, handoff);
-        }
-        const clean = sanitizeAvatars(avatars, YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB));
-        if (clean) Object.assign(handoff.avatars, clean);
-        return { count: Object.keys(handoff.avatars).length };
-      });
-    }
-    case 'tab-handoff-finish': {
-      if (!contentTab) throw new Error('Unsupported handoff.');
-      return cacheTask(async () => {
-        const { key, pageId, transferId, stem, meta } = message;
-        const { index, visits, settings } = await cacheState();
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.incognito || sourceKey(tab.url) !== key || visits[tabId]?.key !== key || visits[tabId].pageId !== pageId) {
-          throw new Error('The YouTube source changed.');
-        }
-        const stateKey = tabId + ':' + String(transferId || '');
-        const handoff = tabHandoffs.get(stateKey) || { tabId, key, pageId, bytes: 0, totalComments: 0, chunkCount: 0, avatars: Object.create(null) };
-        tabHandoffs.delete(stateKey);
-        if (!hasIndexedDb() || !meta || typeof meta !== 'object') return { saved: false };
-        const cleanAv = sanitizeAvatars(handoff.avatars, YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB));
-        const avRes = await writeExportAvatars(key, cleanAv || {});
-        const snapshotMeta = {
-          source: YTCT.sourceLink(key).href,
-          metadata: normalizeMetadata(meta.metadata || {}, key),
-          exportedAt: String(meta.exportedAt || new Date().toISOString()).slice(0, 64),
-          startedAt: meta.startedAt ? String(meta.startedAt).slice(0, 64) : null,
-          reportedCount: Math.max(0, Math.floor(Number(meta.reportedCount) || 0)),
-          collection: {
-            status: meta.collection?.status === 'complete' ? 'complete' : 'partial',
-            reason: String(meta.collection?.reason || '').slice(0, 512),
-            pendingPages: Math.max(0, Math.floor(Number(meta.collection?.pendingPages) || 0)),
-            limitReached: meta.collection?.limitReached === true,
-          },
-          stats: {
-            requests: Math.max(0, Math.floor(Number(meta.stats?.requests) || 0)),
-            attempts: Math.max(0, Math.floor(Number(meta.stats?.attempts) || 0)),
-            sort: String(meta.stats?.sort || '').slice(0, 128),
-            errors: Array.isArray(meta.stats?.errors) ? meta.stats.errors.slice(0, 20).map((e) => String(e).slice(0, 512)) : [],
-          },
-        };
-        const common = prune(index, settings, visits);
-        const persistable = settings.cacheEnabled && (handoff.bytes + avRes.bytes) <= common.limit;
-        const fin = await finalizeChunkedWrite(key, {
-          stem: YTCT.sanitizeName(String(stem || ''), 180),
-          snapshotMeta,
-          totalComments: handoff.totalComments,
-          chunkCount: handoff.chunkCount,
-          chunkSize: CHUNK_SIZE,
-          hasAvatars: avRes.hasAvatars,
-          bytes: handoff.bytes + avRes.bytes,
-          pageId,
-          ephemeral: !persistable,
-          tabId,
-        });
-        if (persistable && fin.bytes <= common.limit) {
-          index[key] = {
-            savedAt: Date.now(),
-            pageId,
-            used: visits[tabId].used,
-            bytes: fin.bytes,
-            status: snapshotMeta.collection.status,
-          };
-          const result = prune(index, settings, visits, key);
-          await persistCache(index, [...common.removed, ...result.removed].filter((r) => r !== entryKey(key)));
-          return { saved: true, bytes: fin.bytes };
-        }
-        if (common.removed.length) await persistCache(index, common.removed);
-        return {
-          saved: false,
-          ephemeral: true,
-          bytes: fin.bytes,
-          ...(settings.cacheEnabled && fin.bytes > common.limit
-            ? { reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' }
-            : {}),
-        };
-      });
-    }
+      return cacheTask(() => handleHandoff(message, tabId));
     case 'direct-export-start': {
       const { key, pageId, stem } = message;
       const { visits, settings } = await cacheState();
@@ -1089,7 +1108,8 @@ async function handle(message, sender) {
       const info = directStreams.get(streamId);
       if (!info || info.tabId !== tabId) throw new Error('Export stream is not active.');
       directStreams.delete(streamId);
-      await exportStreamFinish({ streamId });
+      const header = info.format === 'markdown' && typeof message.header === 'string' ? message.header : '';
+      await exportStreamFinish({ streamId, header });
       return true;
     }
     case 'direct-export-abort': {
@@ -1121,7 +1141,7 @@ async function handle(message, sender) {
       return cacheTask(() => llmApprovalsAction(message));
     case 'ask-history':
       if (!panelTab) throw new Error('Open the side panel to view Ask history.');
-      return cacheTask(() => askHistoryAction(message));
+      return cacheTask(() => askHistoryAction(message, tabId));
     case 'pricing-lookup':
       if (!panelTab) throw new Error('Open the side panel to check model pricing.');
       return lookupPricingInWorker({
@@ -1142,15 +1162,8 @@ async function handle(message, sender) {
           throw new Error('The YouTube source changed.');
         }
         if (message.type === 'download-cache') {
-          const canReadIdb = hasIndexedDb();
-          if (canReadIdb) {
-            const meta = await getExportMeta(key).catch(() => null);
-            const allowed = meta && (
-              (settings.cacheEnabled && !!index[key] && !meta.ephemeral)
-              || (meta.ephemeral && meta.tabId === tabId && meta.pageId === pageId)
-            );
-            if (allowed) return { mode: 'idb', key, format: settings.format };
-          }
+          const found = await findExport(key, tabId, pageId, settings.cacheEnabled && !!index[key], false);
+          if (found) return { mode: 'idb', key: found.storageKey, format: settings.format };
           const entry = await cacheAction({ ...message, type: 'read-cache', explicit: false }, tabId);
           return { mode: 'entry', entry, format: settings.format };
         }
@@ -1388,7 +1401,6 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
   syncTabSidePanel(tabId);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  for (const [k, h] of tabHandoffs) if (h.tabId === tabId) tabHandoffs.delete(k);
   for (const [sid, s] of directStreams) {
     if (s.tabId === tabId) {
       directStreams.delete(sid);
@@ -1410,13 +1422,30 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   releaseTab(tabId);
 });
 
+async function maintainStorage() {
+  const { index, settings, visits } = await cacheState();
+  const { removed } = prune(index, settings, visits);
+  if (removed.length) await persistCache(index, removed);
+  await removeOrphanedExports(index, visits);
+  await storedConversations(settings);
+}
+
+function recoverStorage() {
+  cacheTask(async () => {
+    await maintainStorage();
+    if (hasIndexedDb()) await sweepUnownedData();
+  }).catch(() => {});
+}
+
 chrome.runtime.onInstalled.addListener(() => {
+  recoverStorage();
   chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
   chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
   chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
   chrome.alarms.create('maintenance', { periodInMinutes: 30 });
 });
 chrome.runtime.onStartup.addListener(() => {
+  recoverStorage();
   chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
   chrome.alarms.create('maintenance', { periodInMinutes: 30 });
 });
@@ -1426,11 +1455,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     return;
   }
   if (alarm.name !== 'maintenance') return;
-  cacheTask(async () => {
-    const { index, settings, visits } = await cacheState();
-    const { removed } = prune(index, settings, visits);
-    if (removed.length) await persistCache(index, removed);
-    await removeOrphanedExports(index, visits);
-  }).catch(() => {});
+  cacheTask(maintainStorage).catch(() => {});
   modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
 });

@@ -123,6 +123,24 @@ export function normalizeTranscript(input) {
     ? { ok: true, text: input.text, segments: count(input.segments) } : null;
 }
 
+export function normalizeCollection(collection = {}, stats) {
+  const failed = Array.isArray(collection?.failedReplyParents)
+    ? [...new Set(collection.failedReplyParents.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 160).slice(0, 35000))]
+    : [];
+  // Older exports could record a failed request only in their warning list.
+  const skipped = failed.length > 0 || (Array.isArray(stats?.errors) && stats.errors.some((e) => /^Reply thread skipped:/i.test(e)));
+  const pendingPages = count(collection?.pendingPages);
+  const complete = collection?.status === 'complete' && !skipped && !pendingPages && !collection?.limitReached;
+  return {
+    status: complete ? 'complete' : 'partial',
+    ...(failed.length ? { failedReplyParents: failed } : {}),
+    reason: skipped && collection?.status === 'complete'
+      ? 'Some replies could not be loaded. Refresh to retry.' : text(collection?.reason, 512),
+    pendingPages,
+    limitReached: collection?.limitReached === true,
+  };
+}
+
 export function normalizeEntry(key, input, { maxLimitMB = DEFAULT_COMMENT_LIMIT_MB, skipSizeCheck = false } = {}) {
   const limitMB = normalizeCommentSizeLimitMB(maxLimitMB);
   const maxBytes = maxEntryBytesForLimitMB(limitMB);
@@ -168,12 +186,7 @@ export function normalizeEntry(key, input, { maxLimitMB = DEFAULT_COMMENT_LIMIT_
       exportedAt: text(snapshot.exportedAt, 64),
       startedAt: text(snapshot.startedAt, 64) || null,
       reportedCount: count(snapshot.reportedCount),
-      collection: {
-        status: snapshot.collection.status === 'complete' ? 'complete' : 'partial',
-        reason: text(snapshot.collection.reason, 512),
-        pendingPages: count(snapshot.collection.pendingPages),
-        limitReached: snapshot.collection.limitReached === true,
-      },
+      collection: normalizeCollection(snapshot.collection, snapshot.stats),
       stats: {
         requests: count(snapshot.stats.requests), attempts: count(snapshot.stats.attempts),
         sort: text(snapshot.stats.sort, 128), errors: snapshot.stats.errors.slice(0, 20).map((error) => text(error, 512)),

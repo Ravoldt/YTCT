@@ -71,7 +71,7 @@ function connect() {
         if (!stream) throw new Error('Export stream is not active.');
         exportStreams.delete(streamId);
         flushExportStreamStrings(stream);
-        const blob = new Blob(stream.blobs, { type: stream.mimeType });
+        const blob = new Blob([payload.header || '', ...stream.blobs], { type: stream.mimeType });
         stream.blobs = [];
         triggerBlobDownload(blob, stream.filename);
         send({ type: 'done' });

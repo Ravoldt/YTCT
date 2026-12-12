@@ -3,7 +3,7 @@ import { extractCitedCommentIds, extractCitedCommentPairs, renderAnswer } from '
 import { askOllama, loadedModel } from './ollama.mjs';
 import { askRemote, messageTokens } from './remote.mjs';
 import { normalizeEntry, normalizeTranscript } from './export-entry.mjs';
-import { getExportAvatars, hasIndexedDb, putExportChunked, readExportEntry } from './export-store.mjs';
+import { deleteExport, getExportAvatars, hasIndexedDb, putExportChunked, readExportEntry } from './export-store.mjs';
 import {
   activeFilterList, countActiveFilters, defaultFilters, semanticModelSpec, validateRegex,
 } from './search-engine.mjs';
@@ -164,7 +164,7 @@ function setLlmConfig(next) {
   const before = destinationOf(activeLlm());
   llm = next;
   if (destinationOf(activeLlm()) === before) return;
-  if (job || history.length || leaseRequested) clearChat();
+  if (job || activeConversationId || history.length || leaseRequested) clearChat();
   resetVideoCost();
   clearTelemetry();
 }
@@ -505,7 +505,11 @@ function stopAsking() {
   return release();
 }
 
-function clearChat() {
+function clearChat({ forgetSession = true } = {}) {
+  if (forgetSession && activeConversationId && state) {
+    worker('ask-history', { action: 'new', id: activeConversationId, pageId: state.pageId })
+      .catch((error) => notice(error.message));
+  }
   stopAsking();
   setUnreadAskAnswer(false);
   history = [];
@@ -518,7 +522,6 @@ function clearChat() {
   resetVideoCost();
   clearTelemetry();
   byId('ai-status').textContent = idleAiStatus();
-  chrome.storage.session.remove('chat:' + tabId).catch(() => { });
   updateComposer();
 }
 
@@ -1491,11 +1494,7 @@ function formatCollectedTime(entry) {
 
 async function loadEntryFromIdb(key) {
   if (!key || !hasIndexedDb()) return null;
-  try {
-    return await readExportEntry(key, { includeAvatars: false });
-  } catch {
-    return null;
-  }
+  return readExportEntry(key, { includeAvatars: false });
 }
 
 function makeLazyAvatarLoader(key) {
@@ -1560,7 +1559,8 @@ function updatePageHeader() {
     const base = collected ? collected.text : 'Imported comments';
     const suffix = limitReached ? ' · size limit reached' : partial ? ' · partial' : '';
     statusEl.textContent = base + suffix;
-    if (collected) statusEl.title = 'Collected ' + collected.full;
+    if (partial && state.entry.snapshot.collection.reason) statusEl.title = state.entry.snapshot.collection.reason;
+    else if (collected) statusEl.title = 'Collected ' + collected.full;
     else statusEl.removeAttribute('title');
   } else if (progress.status === 'scheduled') {
     statusEl.textContent = progress.reason || 'Collection will begin soon…';
@@ -1669,9 +1669,10 @@ function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvata
   state.streamMeta = null;
   state.streamAvatars = null;
   state.entry = entry;
+  state.avatarKey = entry.avatarKey || lazyAvatarsKey;
   newCommentsCount = 0;
-  const loadAvatars = !entry.snapshot?.avatars && entry.snapshot?.hasAvatars && lazyAvatarsKey
-    ? makeLazyAvatarLoader(lazyAvatarsKey)
+  const loadAvatars = !entry.snapshot?.avatars && entry.snapshot?.hasAvatars && state.avatarKey
+    ? makeLazyAvatarLoader(state.avatarKey)
     : null;
   if (wasStreaming || entry.snapshot?.exportedAt !== previous?.snapshot?.exportedAt || entry.markdown !== previous?.markdown || !previous) {
     viewer.load(entry, { streaming: false, preserveScroll, loadAvatars });
@@ -1765,6 +1766,47 @@ function renderSavedAssistantBubble(node, turn, turnLinks, linkActions = actions
   node.append(body);
 }
 
+function appendRetryButton(parent, turn) {
+  if (!turn.question) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'link-btn';
+  button.textContent = 'Retry with another model';
+  button.addEventListener('click', () => retryWithModel(turn));
+  parent.append(button);
+}
+
+async function retryWithModel(turn) {
+  if (job || !state) return notice('Finish or stop the current question first.');
+  const current = state;
+  const candidates = llm.profiles.filter((p) => p.id !== turn.profileId || p.model !== turn.model);
+  if (!candidates.length) return notice('Add another profile in Settings → LLM to compare answers.');
+  const picker = byId('retry-dialog');
+  const select = byId('retry-profile');
+  select.replaceChildren(...candidates.map((p) => new Option(p.label || p.model, p.id)));
+  if (candidates.some((p) => p.id === activeLlm()?.id)) select.value = activeLlm().id;
+  const selected = () => candidates.find((p) => p.id === select.value);
+  select.onchange = () => { byId('retry-destination').textContent = describeDestination(destinationOf(selected())); };
+  select.onchange();
+  byId('retry-question').textContent = turn.question;
+  byId('retry-unsaved').hidden = settings.saveChatHistory || !activeConversationTurns.length;
+  picker.returnValue = '';
+  picker.showModal();
+  await new Promise((resolve) => picker.addEventListener('close', resolve, { once: true }));
+  const profile = selected();
+  if (picker.returnValue !== 'send' || !profile || job || state !== current) return;
+  try {
+    const { config } = await worker('llm-activate', { id: profile.id });
+    if (job || state !== current) return;
+    setLlmConfig(config);
+    applyAssistantName();
+    if (destinationOf(activeLlm()) !== destinationOf(profile)) return notice('Profile changed. Choose a model again.');
+    clearChat();
+    setMode('ai');
+    await ask(turn.question);
+  } catch (error) { notice(error.message); }
+}
+
 function appendBubbleMeta(node, meta = null) {
   if (!node || !meta) return;
   const parts = [];
@@ -1779,6 +1821,7 @@ function appendBubbleMeta(node, meta = null) {
   const bar = document.createElement('div');
   bar.className = 'bubble-meta';
   bar.textContent = parts.join(' · ');
+  appendRetryButton(bar, meta);
   node.append(bar);
 }
 
@@ -1831,13 +1874,11 @@ async function loadAskHistory() {
 }
 
 async function persistActiveConversation() {
-  if (!state?.key || !activeConversationTurns.length) return;
-  if (!activeConversationId) {
-    activeConversationId = 'conv-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
-  }
+  if (!state?.key || !activeConversationId || !activeConversationTurns.length) return;
   const conversation = {
     id: activeConversationId,
     key: state.key,
+    destination: historyDestination,
     title: state.title || state.entry?.snapshot?.metadata?.title || '',
     createdAt: activeConversationTurns[0]?.timestamp || Date.now(),
     updatedAt: activeConversationTurns.at(-1)?.timestamp || Date.now(),
@@ -1845,24 +1886,51 @@ async function persistActiveConversation() {
     turns: activeConversationTurns,
   };
   try {
-    const list = await worker('ask-history', { action: 'save', conversation });
-    if (Array.isArray(list)) askHistory = list;
-  } catch {}
-  renderAskHistoryButton();
-  if (askHistoryOpen) renderAskHistoryPanel();
+    const saved = await worker('ask-history', {
+      action: 'save', key: state.key, pageId: state.pageId, id: conversation.id,
+      destination: conversation.destination, conversation,
+    });
+    if (!saved && activeConversationId === conversation.id) clearChat({ forgetSession: false });
+  } catch (error) {
+    notice('Could not save this chat. ' + error.message);
+  }
 }
 
-function loadPastConversation(conv) {
-  if (!conv || !state?.key || conv.key !== state.key) return;
-  stopAsking();
+function describeDestination(destination) {
+  try {
+    const [, provider, endpoint, model] = JSON.parse(destination);
+    return provider + ' / ' + model + ' at ' + endpoint;
+  } catch {
+    return 'an older chat with an unverified destination';
+  }
+}
+
+async function loadPastConversation(conv) {
+  const current = state;
+  if (!conv || !current?.key || conv.key !== current.key || job) return;
+  const destination = destinationOf(activeLlm());
+  if (!destination) return notice('Choose a model in Settings → LLM first.');
+  const copy = !conv.destination || conv.destination !== destination;
+  if (copy && !window.confirm('Copy this conversation from ' + describeDestination(conv.destination)
+    + ' to ' + describeDestination(destination) + '? Future questions can send its earlier questions and answers to this model.')) return;
+  try {
+    const saved = await worker('ask-history', {
+      action: 'resume', id: conv.id, key: current.key, pageId: current.pageId, destination,
+      ...(copy ? { copyFrom: conv.destination || '' } : {}),
+    });
+    if (state === current && !job && destinationOf(activeLlm()) === destination) displayConversation(saved);
+  } catch (error) { notice(error.message); }
+}
+
+function displayConversation(conv) {
+  if (!conv?.destination || conv.destination !== destinationOf(activeLlm()) || conv.key !== state?.key) return;
   setAskHistoryOpen(false);
   activeConversationId = conv.id;
   activeConversationTurns = (conv.turns || []).map((t) => ({ ...t }));
   history = [];
   chat.replaceChildren();
-  const profile = activeLlm();
-  historyDestination = destinationOf(profile);
-  historyHasTranscript = settings.shareTranscript && state.key.startsWith('video:');
+  historyDestination = conv.destination;
+  historyHasTranscript = !!conv.shareTranscript;
   let loadedCostTotal = 0;
   let loadedCostPrompts = 0;
   const allCitedIds = [];
@@ -1905,17 +1973,7 @@ function loadPastConversation(conv) {
     renderTelemetry();
   }
   chat.scrollTop = chat.scrollHeight;
-  chrome.storage.session.set({
-    ['chat:' + tabId]: {
-      pageId: state.pageId,
-      key: state.key,
-      destination: historyDestination,
-      shareTranscript: historyHasTranscript,
-      conversationId: activeConversationId,
-      turns: activeConversationTurns,
-      history,
-    },
-  }).catch(() => {});
+  history = history.slice(-40);
   updateComposer();
 }
 
@@ -1954,11 +2012,11 @@ function renderAskHistoryPanel() {
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'link-btn';
-    clearBtn.textContent = 'Clear';
+    clearBtn.textContent = askHistoryScope === 'all' ? 'Clear all history' : 'Clear history';
     clearBtn.addEventListener('click', async () => {
       const targetMsg = askHistoryScope === 'current'
-        ? `Clear saved Ask history for ${kindLabel.toLowerCase()}?`
-        : 'Clear all saved Ask history across all videos and posts?';
+        ? `Delete all saved and active chats for ${kindLabel.toLowerCase()}?`
+        : 'Delete all saved and active chats across all videos and posts?';
       if (!window.confirm(targetMsg)) return;
       try {
         const list = await worker('ask-history', {
@@ -1966,6 +2024,9 @@ function renderAskHistoryPanel() {
           key: askHistoryScope === 'current' ? currentKey : '',
         });
         askHistory = Array.isArray(list) ? list : [];
+        if (activeConversationId && (askHistoryScope === 'all' || state?.key === currentKey)) {
+          clearChat({ forgetSession: false });
+        }
         renderAskHistoryButton();
         renderAskHistoryPanel();
       } catch (err) { notice(err.message); }
@@ -1980,6 +2041,12 @@ function renderAskHistoryPanel() {
   headActions.append(doneBtn);
   head.append(tabs, headActions);
   askHistoryPanel.append(head);
+  if (!settings.saveChatHistory) {
+    const info = document.createElement('p');
+    info.className = 'history-sub';
+    info.textContent = 'Saving is off. Enable Save chat history in Settings → General to keep new chats.';
+    askHistoryPanel.append(info);
+  }
 
   if (!shown.length) {
     const empty = document.createElement('div');
@@ -2117,6 +2184,7 @@ function renderAskHistoryPanel() {
         };
         renderSavedAssistantBubble(ta, turn, turnLinks, turnActions);
         turnEl.append(ta);
+        if (samePage) appendRetryButton(turnEl, turn);
       }
       const turnItems = Array.isArray(turn.telemetry?.items) ? turn.telemetry.items : [];
       if (turnItems.length) {
@@ -2177,12 +2245,13 @@ function renderAskHistoryPanel() {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'link-btn';
-    delBtn.textContent = 'Delete';
+    delBtn.textContent = 'Delete conversation';
     delBtn.addEventListener('click', async () => {
       try {
+        if (!window.confirm('Delete this conversation and close any active copies?')) return;
         const list = await worker('ask-history', { action: 'delete', id: conv.id });
         askHistory = Array.isArray(list) ? list : [];
-        if (activeConversationId === conv.id) activeConversationId = '';
+        if (activeConversationId === conv.id) clearChat({ forgetSession: false });
         renderAskHistoryButton();
         renderAskHistoryPanel();
       } catch (err) { notice(err.message); }
@@ -2210,11 +2279,11 @@ async function preparePage(current) {
           avatars: collected.snapshot.avatars || null,
           comments: collected.snapshot.comments,
         });
-      } else if (collected?.storedInIdb || cacheInfo?.location === 'idb') {
-        const stored = await loadEntryFromIdb(current.key);
+      } else if (cacheInfo?.location === 'idb') {
+        const stored = await loadEntryFromIdb(cacheInfo.storageKey);
         if (state !== current) return;
         if (stored) {
-          adoptEntry(stored, { checkNow: true, lazyAvatarsKey: current.key });
+          adoptEntry(stored, { checkNow: true, lazyAvatarsKey: cacheInfo.storageKey });
           loadedFromCache = cacheInfo?.location === 'idb' && !cacheInfo.ephemeral;
         }
       } else if (cacheInfo?.location === 'legacy' && cacheInfo.entry) {
@@ -2229,32 +2298,12 @@ async function preparePage(current) {
     }
     if (state !== current) return;
     await loadLlmConfig();
-    const { ['chat:' + tabId]: saved } = await chrome.storage.session.get('chat:' + tabId);
+    if (state !== current) return;
+    const saved = await worker('ask-history', { action: 'restore', ...identity, destination: destinationOf(activeLlm()) });
     if (state === current && saved?.pageId === current.pageId && saved.key === current.key
-      && Array.isArray(saved.history) && saved.history.length && !history.length && !job) {
-      historyDestination = saved.destination || destinationOf(activeLlm());
-      historyHasTranscript = !!saved.shareTranscript;
-      activeConversationId = saved.conversationId || '';
-      activeConversationTurns = Array.isArray(saved.turns) ? saved.turns : [];
-      history = saved.history;
-      const cited = [];
-      for (const turn of history) {
-        if (turn.role === 'assistant') {
-          const turnLinks = linksForTurn(turn);
-          const node = bubble('assistant');
-          renderSavedAssistantBubble(node, turn, turnLinks, actions);
-          appendBubbleMeta(node, turn);
-          cited.push(...extractCitedCommentIds(turn.content, turnLinks));
-        } else {
-          bubble('user', turn.content);
-        }
-      }
-      if (cited.length) viewer.ensureCommentsLoaded(cited);
-      const lastSavedTelemetry = activeConversationTurns.at(-1)?.telemetry;
-      if (lastSavedTelemetry?.items?.length) {
-        lastTelemetry = lastSavedTelemetry;
-        renderTelemetry();
-      }
+      && saved.destination && saved.destination === destinationOf(activeLlm())
+      && saved.id && saved.turns?.length && !history.length && !job) {
+      displayConversation(saved);
     }
     if (state === current && !current.entry) {
       if (current.progress?.status === 'empty' || current.progress?.status === 'scheduled' || current.progress?.running) {
@@ -2321,9 +2370,9 @@ function accept(message) {
   }
   if (message.event === 'export-ready' && message.pageId === state.pageId) {
     const current = state;
-    loadEntryFromIdb(current.key).then((entry) => {
+    loadEntryFromIdb(message.storageKey).then((entry) => {
       if (state !== current || !entry) return;
-      adoptEntry(entry, { checkNow: false, lazyAvatarsKey: current.key });
+      adoptEntry(entry, { checkNow: false, lazyAvatarsKey: message.storageKey });
       if (message.notice) notice(message.notice);
     }).catch((error) => {
       if (state === current) notice(error.message);
@@ -2988,7 +3037,7 @@ async function confirmSharing(profile, includeTranscript, signal) {
     + (includeTranscript ? ' It may include video captions.' : '')
     + (profile.provider === 'ollama' ? ' It may include a thumbnail or post images.' : '')
     + (isLoopback(endpoint) ? ' Your local server may forward requests to a cloud model.' : ' The provider handles the request under its own terms.')
-    + ' Once accepted, this prompt won’t appear again until you connect a different model.';
+    + ' Your choice is remembered for this provider, endpoint, and model.';
   if (!await confirmAction(text, 'Accept & send', signal)) return false;
   approvedModels.add(key);
   worker('llm-approvals', { action: 'approve', key }).catch(() => {});
@@ -3080,8 +3129,23 @@ async function ask(question) {
     if (!await confirmSharing(profile, includeTranscript, signal)) return;
     signal.throwIfAborted();
     if (askHistoryOpen) setAskHistoryOpen(false);
-    // Keep existing/resumed chat turns even if the user switched models to continue a conversation.
+    if ((history.length && (!activeConversationId || historyDestination !== destination))
+      || destination !== destinationOf(activeLlm())) {
+      throw new Error('The model changed. Start a new chat or explicitly load the previous conversation.');
+    }
+    const fresh = !activeConversationId;
+    const id = activeConversationId || crypto.randomUUID();
+    activeConversationId = id;
     historyDestination = destination;
+    const canContinue = await worker('ask-history', {
+      action: 'begin', fresh, id, destination, key: current.key, pageId: current.pageId,
+    });
+    if (!isCurrent()) return;
+    if (!canContinue) {
+      clearChat({ forgetSession: false });
+      notice('This conversation was removed or changed. Start a new chat.');
+      return;
+    }
     historyHasTranscript = includeTranscript;
     // On prompt send, ensure pricing/output-limit data is < 1 hour old (never background-polled).
     const isLocalProvider = providerSpec(profile.provider).local;
@@ -3217,6 +3281,9 @@ async function ask(question) {
       }
       if (timer === undefined) timer = setTimeout(display, 75);
     };
+    if (!isCurrent() || historyDestination !== destination || destinationOf(activeLlm()) !== destination) {
+      throw new Error('The model or conversation changed. Try again.');
+    }
     const response = profile.provider === 'ollama'
       ? await askOllama(session, history, question, options, handleStreamUpdate, signal, {
         model: profile.model, thinking, idleUnloadSeconds: profile.idleUnloadSeconds,
@@ -3282,17 +3349,6 @@ async function ask(question) {
     history = history.slice(-40);
     success = true;
     await persistActiveConversation();
-    await chrome.storage.session.set({
-      ['chat:' + tabId]: {
-        pageId: current.pageId,
-        key: current.key,
-        destination,
-        shareTranscript: includeTranscript,
-        conversationId: activeConversationId,
-        turns: activeConversationTurns,
-        history,
-      },
-    }).catch(() => { });
     if (!isCurrent()) return;
     const scope = [];
     if (response.fallbackNote) scope.push(response.fallbackNote);
@@ -3374,7 +3430,7 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
       const knownReplyCounts = Object.create(null);
       for (const comment of snap.comments) {
         if (comment.parent) continue;
-        const count = Math.max(storedReplies[comment.id] || 0, YTCT.parseLikes(comment.replyCount));
+        const count = storedReplies[comment.id] || 0;
         if (count > 0) knownReplyCounts[comment.id] = count;
       }
       await tab('collect', {
@@ -3386,7 +3442,9 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
       });
       return;
     }
-    const startFresh = fresh || (!!current.entry && (!partial || limitReached));
+    // A failed page may belong to a parent well outside the incremental scan.
+    // Rebuild partial snapshots, including after the page or browser was reloaded.
+    const startFresh = fresh || (!!current.entry && !isStreaming);
     await tab('collect', { fresh: startFresh });
   } catch (error) {
     if (current === state) {
@@ -3407,7 +3465,7 @@ async function runFullDirectExport() {
     const res = await tab('direct-export');
     if (state === current && res?.ok) {
       const count = Number(res.count) || 0;
-      showToast(count > 0
+      showToast(res.status === 'partial' ? 'Partial export. Some comments could not be loaded.' : count > 0
         ? 'Exported ' + count.toLocaleString() + ' comments to file.'
         : 'Comment export finished.');
     }
@@ -3421,17 +3479,17 @@ async function runFullDirectExport() {
 
 async function persistEntryToStore(current, entry) {
   if (hasIndexedDb()) {
-    const stored = await putExportChunked(current.key, entry, {
-      ephemeral: !settings.cacheEnabled,
-      tabId,
-      pageId: current.pageId,
+    const { generation } = await putExportChunked(current.key, entry, {
+      defer: true, tabId, pageId: current.pageId,
     });
-    return worker('cache-register', {
-      key: current.key,
-      pageId: current.pageId,
-      bytes: stored.bytes,
-      status: entry.snapshot?.collection?.status || 'imported',
-    });
+    try {
+      const result = await worker('cache-register', { key: current.key, pageId: current.pageId, generation });
+      if (state === current && current.entry === entry) current.avatarKey = generation;
+      return result;
+    } catch (error) {
+      await deleteExport(generation).catch(() => {});
+      throw error;
+    }
   }
   return worker('write-cache', { key: current.key, pageId: current.pageId, entry });
 }
@@ -3444,16 +3502,20 @@ async function mergeDeltaEntry(current, delta) {
   const maxComments = YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB);
   const updatedCounts = delta.updatedReplyCounts || {};
   const existing = new Set((base.comments || []).map((comment) => comment.id));
-  const additions = (delta.comments || [])
-    .map((raw) => YTCT.unpackComment(raw))
-    .filter((comment) => comment?.id && !existing.has(comment.id));
+  const additions = [];
+  for (const raw of delta.comments || []) {
+    const comment = YTCT.unpackComment(raw);
+    if (!comment?.id || existing.has(comment.id)) continue;
+    existing.add(comment.id);
+    additions.push(comment);
+  }
   const updatedBase = (base.comments || []).map((comment) => {
     const nextReplyCount = updatedCounts[comment.id];
     return nextReplyCount ? { ...comment, replyCount: nextReplyCount } : comment;
   });
   let mergedAvatars = base.avatars ? { ...base.avatars } : null;
   if (!mergedAvatars && base.hasAvatars && hasIndexedDb()) {
-    const storedAvatars = await getExportAvatars(current.key).catch(() => null);
+    const storedAvatars = await getExportAvatars(current.avatarKey || current.key).catch(() => null);
     if (state !== current) return;
     if (storedAvatars) mergedAvatars = { ...storedAvatars };
   }
@@ -3476,9 +3538,11 @@ async function mergeDeltaEntry(current, delta) {
     ),
     collection: {
       ...base.collection,
+      ...delta.collection,
       status: delta.collection?.status === 'complete' && base.collection?.status === 'complete' ? 'complete' : 'partial',
       limitReached: !!base.collection?.limitReached || !!delta.collection?.limitReached || comments.length >= maxComments,
     },
+    stats: delta.stats || base.stats,
     ...(mergedAvatars ? { avatars: mergedAvatars } : {}),
     comments,
   };
@@ -3487,7 +3551,9 @@ async function mergeDeltaEntry(current, delta) {
   if (additions.length > 0) {
     const preserveScroll = wasAutoRefresh && viewer.list.scrollTop > 24;
     await receiveEntry(current, mergedRaw, { preserveScroll });
-    if (state === current) {
+    if (state === current && current.entry.snapshot.collection.status === 'partial') {
+      notice(current.entry.snapshot.collection.reason || 'Refresh was incomplete.');
+    } else if (state === current) {
       showToast(additions.length === 1 ? 'Added 1 new comment.' : 'Added ' + additions.length.toLocaleString() + ' new comments.');
     }
   } else {
@@ -3496,8 +3562,10 @@ async function mergeDeltaEntry(current, delta) {
     current.entry = normalized;
     updatePageHeader();
     startCountPolling(current, false);
-    persistEntryToStore(current, normalized).catch(() => { });
-    if (!wasAutoRefresh) showToast('No new comments found.');
+    await persistEntryToStore(current, normalized);
+    if (state !== current) return;
+    if (normalized.snapshot.collection.status === 'partial') notice(normalized.snapshot.collection.reason || 'Refresh was incomplete.');
+    else if (!wasAutoRefresh) showToast('No new comments found.');
   }
 }
 
@@ -3518,13 +3586,13 @@ async function loadSavedExport() {
     if (state !== current) return;
     let entry = null;
     if (cacheInfo?.location === 'idb') {
-      entry = await loadEntryFromIdb(current.key);
+      entry = await loadEntryFromIdb(cacheInfo.storageKey);
     } else if (cacheInfo?.location === 'legacy' && cacheInfo.entry) {
       entry = cacheInfo.entry;
     }
     if (state !== current) return;
     if (!entry) return settingsError('There is no saved export for this source.');
-    adoptEntry(entry, { checkNow: true, lazyAvatarsKey: cacheInfo.location === 'idb' ? current.key : '' });
+    adoptEntry(entry, { checkNow: true, lazyAvatarsKey: cacheInfo.storageKey || '' });
     await worker('mark-used', identity);
     closeSettings();
   } catch (error) { settingsError(error.message); }
@@ -3601,6 +3669,9 @@ async function saveSettings(event) {
     values.largeLimitWarned = true;
   }
   try {
+    const days = Number(values.chatHistoryDays);
+    if (days > 0 && (!previous.chatHistoryDays || previous.chatHistoryDays > days)
+      && !window.confirm('Delete saved chats last updated more than ' + days + ' day(s) ago and apply this limit going forward?')) return;
     settings = (await worker('settings', { values })).settings;
     viewer.setSettings(settings);
     if (previous.semanticModel !== settings.semanticModel || previous.semanticDevice !== settings.semanticDevice || !settings.semanticSearchEnabled) {
@@ -5085,6 +5156,7 @@ byId('clear-chat').addEventListener('click', () => { clearChat(); });
 askHistoryBtn?.addEventListener('click', () => {
   askHistoryScope = state?.key ? 'current' : 'all';
   setAskHistoryOpen(!askHistoryOpen);
+  if (askHistoryOpen) loadAskHistory();
 });
 telemetryToggleBtn.addEventListener('click', () => {
   telemetryDrawerOpen = !telemetryDrawerOpen;
@@ -5436,9 +5508,17 @@ byId('composer').addEventListener('submit', (event) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session') {
+    const change = changes['chat:' + tabId];
+    if (change?.oldValue?.id && change.oldValue.id === activeConversationId && !change.newValue) {
+      clearChat({ forgetSession: false });
+    }
+    return;
+  }
   if (area !== 'local') return;
   if (changes.settings?.newValue) {
     settings = changes.settings.newValue;
+    if (askHistoryOpen) renderAskHistoryPanel();
     viewer.setSettings(settings);
     updateFeedToolsUi();
   }

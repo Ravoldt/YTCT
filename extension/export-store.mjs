@@ -3,6 +3,8 @@
 // lazy-loaded avatars map keyed by authorChannelId, avoiding chrome.storage.local freezes and
 // Chrome's 64 MiB single-message IPC limit.
 
+import { normalizeCollection } from './export-entry.mjs';
+
 export const DB_NAME = 'ytct-exports';
 export const DB_VERSION = 1;
 export const CHUNK_SIZE = 5000;
@@ -85,27 +87,110 @@ function byteSizeOf(value) {
   }
 }
 
-function deleteChunksForKey(db, key, fromIndex = 0) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('chunks', 'readwrite');
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed.'));
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted.'));
-    const store = tx.objectStore('chunks');
-    const req = store.index('by_key').getAllKeys(key);
-    req.onsuccess = () => {
-      const keys = Array.isArray(req.result) ? req.result : [];
-      if (fromIndex === 0) {
-        for (const k of keys) store.delete(k);
-      } else {
-        const prefix = key + '#';
-        for (const k of keys) {
-          const n = Number(String(k).slice(prefix.length));
-          if (!Number.isFinite(n) || n >= fromIndex) store.delete(k);
-        }
-      }
+// Never overwrite published chunks in place. The pending row owns all data until
+// a single transaction swaps the public pointer and removes the previous data.
+const stores = ['meta', 'chunks', 'avatars'];
+
+function removeData(tx, owner) {
+  const chunks = tx.objectStore('chunks');
+  const keys = chunks.index('by_key').getAllKeys(owner);
+  keys.onsuccess = () => {
+    for (const id of keys.result) chunks.delete(id);
+  };
+  tx.objectStore('avatars').delete(owner);
+}
+
+export async function beginExportWrite(sourceKey, { tabId, pageId = '' } = {}) {
+  const db = await openExportDb();
+  if (!db) throw new Error('IndexedDB is unavailable.');
+  const key = 'pending:' + crypto.randomUUID();
+  const tx = db.transaction('meta', 'readwrite');
+  tx.objectStore('meta').put({
+    key, sourceKey, pending: true, tabId, pageId, savedAt: Date.now(),
+    chunkCount: 0, totalComments: 0, bytes: 0, hasAvatars: false,
+  });
+  await txDone(tx);
+  return key;
+}
+
+// Check ownership in the same transaction as each write. A cancelled producer
+// cannot recreate chunks after a tab closes or the user clears storage.
+async function updatePending(key, tables, update) {
+  const db = await openExportDb();
+  if (!db) throw new Error('IndexedDB is unavailable.');
+  const tx = db.transaction(['meta', ...tables], 'readwrite');
+  const meta = tx.objectStore('meta');
+  const request = meta.get(key);
+  let result;
+  let failure;
+  request.onsuccess = () => {
+    const row = request.result;
+    try {
+      if (!row?.pending) throw new Error('Export transfer expired or was cancelled.');
+      result = update(row, tx);
+      if (result !== null) meta.put({ ...row, savedAt: Date.now() });
+    } catch (error) {
+      failure = error;
+      tx.abort();
+    }
+  };
+  try { await txDone(tx); } catch (error) { throw failure || error; }
+  if (failure) throw failure;
+  return result;
+}
+
+export function writeExportChunk(key, index, comments) {
+  const record = { id: key + '#' + index, key, index, comments };
+  const bytes = byteSizeOf(record);
+  return updatePending(key, ['chunks'], (row, tx) => {
+    if (row.ready || row.chunkCount !== index || !comments.length) throw new Error('Invalid export chunk sequence.');
+    tx.objectStore('chunks').put(record);
+    row.chunkCount++;
+    row.totalComments += comments.length;
+    row.bytes += bytes;
+    return { bytes };
+  });
+}
+
+export function writeExportAvatars(key, map) {
+  if (!map || !Object.keys(map).length) return;
+  const record = { key, map };
+  const bytes = byteSizeOf(record);
+  return updatePending(key, ['avatars'], (row, tx) => {
+    if (row.ready || row.hasAvatars) throw new Error('Unexpected avatar data.');
+    tx.objectStore('avatars').put(record);
+    row.hasAvatars = true;
+    row.bytes += bytes;
+  });
+}
+
+export function finalizeChunkedWrite(key, { stem, snapshotMeta, markdown, transcript, chunkSize = CHUNK_SIZE, totalComments, chunkCount }) {
+  return updatePending(key, [], (row) => {
+    if (row.ready || row.totalComments !== totalComments || row.chunkCount !== chunkCount) {
+      throw new Error('Incomplete export transfer. Please collect again.');
+    }
+    Object.assign(row, {
+      ready: true, stem, snapshotMeta, chunkSize,
+      ...(snapshotMeta ? {} : { markdown: markdown || '' }),
+      ...(transcript ? { transcript } : {}),
+    });
+    row.bytes += byteSizeOf(row);
+    return { generation: key, bytes: row.bytes, chunkCount, totalComments, hasAvatars: row.hasAvatars };
+  });
+}
+
+export function publishExport(generation, key, ephemeral) {
+  return updatePending(generation, ['chunks', 'avatars'], (row, tx) => {
+    if (!row.ready) throw new Error('Incomplete export transfer.');
+    const { pending, ready, sourceKey, ...data } = row;
+    const meta = tx.objectStore('meta');
+    const previous = meta.get(key);
+    previous.onsuccess = () => {
+      if (previous.result) removeData(tx, previous.result.generation || key);
+      meta.put({ ...data, key, generation, ephemeral, savedAt: Date.now() });
+      meta.delete(generation);
     };
-    req.onerror = () => reject(req.error || new Error('IndexedDB request failed.'));
+    return null;
   });
 }
 
@@ -115,118 +200,60 @@ export async function putExportChunked(key, entry, {
   chunkSize = CHUNK_SIZE,
   pageId = '',
   avatarsOverride = null,
+  defer = false,
 } = {}) {
-  const db = await openExportDb();
-  if (!db) throw new Error('IndexedDB is unavailable.');
-  const { packComment, compactAvatarUrl } = YTCT;
-  const sizePerChunk = Math.max(1, Math.min(20000, Math.floor(Number(chunkSize) || CHUNK_SIZE)));
-  let totalBytes = 0;
+  const generation = await beginExportWrite(key, { tabId, pageId });
+  try {
+    const { packComment, compactAvatarUrl } = YTCT;
+    const sizePerChunk = Math.max(1, Math.min(20000, Math.floor(Number(chunkSize) || CHUNK_SIZE)));
+    const snap = entry.snapshot;
+    const allComments = Array.isArray(snap?.comments) ? snap.comments : [];
+    const avatars = Object.create(null);
+    const incomingAvatars = avatarsOverride || snap?.avatars;
+    if (incomingAvatars && typeof incomingAvatars === 'object') {
+      for (const [cid, val] of Object.entries(incomingAvatars)) {
+        if (!cid || cid === '__proto__' || cid === 'constructor' || cid === 'prototype') continue;
+        const comp = compactAvatarUrl(val);
+        if (comp) avatars[cid] = comp;
+      }
+    }
 
-  // Markdown-only imported export (no structured snapshot).
-  if (!entry.snapshot) {
-    const metaRecord = {
-      key,
+    // Write comments in chunks of `sizePerChunk` compact records so no single transaction stalls the UI.
+    let chunkIndex = 0;
+    for (let offset = 0; offset < allComments.length; offset += sizePerChunk) {
+      const slice = allComments.slice(offset, offset + sizePerChunk);
+      const packed = [];
+      for (const comment of slice) {
+        const p = packComment(comment, avatars);
+        if (p) packed.push(p);
+      }
+      await writeExportChunk(generation, chunkIndex++, packed);
+      if (offset + sizePerChunk < allComments.length) await yieldTick();
+    }
+    await writeExportAvatars(generation, avatars);
+    const staged = await finalizeChunkedWrite(generation, {
       stem: entry.stem || '',
-      markdown: entry.markdown || '',
-      ...(entry.transcript ? { transcript: entry.transcript } : {}),
-      snapshotMeta: null,
-      totalComments: 0,
-      chunkCount: 0,
+      transcript: entry.transcript,
+      markdown: entry.markdown,
+      snapshotMeta: snap ? {
+        source: snap.source,
+        metadata: snap.metadata,
+        exportedAt: snap.exportedAt,
+        startedAt: snap.startedAt || null,
+        reportedCount: snap.reportedCount || 0,
+        collection: snap.collection,
+        stats: snap.stats,
+      } : null,
+      totalComments: allComments.length,
+      chunkCount: chunkIndex,
       chunkSize: sizePerChunk,
-      hasAvatars: false,
-      bytes: 0,
-      savedAt: Date.now(),
-      pageId: pageId || '',
-      ephemeral: !!ephemeral,
-      tabId: Number.isInteger(tabId) && tabId > 0 ? tabId : null,
-    };
-    metaRecord.bytes = byteSizeOf(metaRecord);
-    await deleteChunksForKey(db, key, 0);
-    const tx = db.transaction(['meta', 'avatars'], 'readwrite');
-    tx.objectStore('meta').put(metaRecord);
-    tx.objectStore('avatars').delete(key);
-    await txDone(tx);
-    return { bytes: metaRecord.bytes, chunkCount: 0, totalComments: 0, hasAvatars: false };
+    });
+    if (!defer) await publishExport(generation, key, ephemeral);
+    return staged;
+  } catch (error) {
+    await deleteExport(generation).catch(() => {});
+    throw error;
   }
-
-  const snap = entry.snapshot;
-  const allComments = Array.isArray(snap.comments) ? snap.comments : [];
-  const avatars = Object.create(null);
-  const incomingAvatars = avatarsOverride || snap.avatars;
-  if (incomingAvatars && typeof incomingAvatars === 'object') {
-    for (const [cid, val] of Object.entries(incomingAvatars)) {
-      if (!cid || cid === '__proto__' || cid === 'constructor' || cid === 'prototype') continue;
-      const comp = compactAvatarUrl(val);
-      if (comp) avatars[cid] = comp;
-    }
-  }
-
-  // Write comments in chunks of `sizePerChunk` compact records so no single transaction stalls the UI.
-  let chunkIndex = 0;
-  for (let offset = 0; offset < allComments.length; offset += sizePerChunk) {
-    const slice = allComments.slice(offset, offset + sizePerChunk);
-    const packed = [];
-    for (const comment of slice) {
-      const p = packComment(comment, avatars);
-      if (p) packed.push(p);
-    }
-    const chunkRecord = { id: key + '#' + chunkIndex, key, index: chunkIndex, comments: packed };
-    totalBytes += byteSizeOf(chunkRecord);
-    const tx = db.transaction('chunks', 'readwrite');
-    tx.objectStore('chunks').put(chunkRecord);
-    await txDone(tx);
-    chunkIndex++;
-    if (offset + sizePerChunk < allComments.length) await yieldTick();
-  }
-
-  // Remove any leftover trailing chunks from an earlier larger export for this key.
-  await deleteChunksForKey(db, key, chunkIndex);
-
-  const avatarMap = { ...avatars };
-  const hasAvatars = Object.keys(avatarMap).length > 0;
-  if (hasAvatars) {
-    const avRecord = { key, map: avatarMap };
-    totalBytes += byteSizeOf(avRecord);
-    const avTx = db.transaction('avatars', 'readwrite');
-    avTx.objectStore('avatars').put(avRecord);
-    await txDone(avTx);
-  } else {
-    const avTx = db.transaction('avatars', 'readwrite');
-    avTx.objectStore('avatars').delete(key);
-    await txDone(avTx);
-  }
-
-  const metaRecord = {
-    key,
-    stem: entry.stem || '',
-    ...(entry.transcript ? { transcript: entry.transcript } : {}),
-    snapshotMeta: {
-      source: snap.source,
-      metadata: snap.metadata,
-      exportedAt: snap.exportedAt,
-      startedAt: snap.startedAt || null,
-      reportedCount: snap.reportedCount || 0,
-      collection: snap.collection,
-      stats: snap.stats,
-    },
-    totalComments: allComments.length,
-    chunkCount: chunkIndex,
-    chunkSize: sizePerChunk,
-    hasAvatars,
-    bytes: 0,
-    savedAt: Date.now(),
-    pageId: pageId || '',
-    ephemeral: !!ephemeral,
-    tabId: Number.isInteger(tabId) && tabId > 0 ? tabId : null,
-  };
-  totalBytes += byteSizeOf(metaRecord);
-  metaRecord.bytes = totalBytes;
-
-  const metaTx = db.transaction('meta', 'readwrite');
-  metaTx.objectStore('meta').put(metaRecord);
-  await txDone(metaTx);
-
-  return { bytes: totalBytes, chunkCount: chunkIndex, totalComments: allComments.length, hasAvatars };
 }
 
 export async function getExportMeta(key) {
@@ -234,28 +261,34 @@ export async function getExportMeta(key) {
   if (!db) return null;
   const tx = db.transaction('meta', 'readonly');
   const rec = await reqPromise(tx.objectStore('meta').get(key));
+  if (rec?.snapshotMeta && !rec.generation && !rec.pending) {
+    const snap = rec.snapshotMeta;
+    snap.collection = normalizeCollection(snap.collection, snap.stats);
+  }
   return rec || null;
 }
 
-export async function getExportChunk(key, index) {
+export async function getExportChunk(key, index, meta = null) {
+  const owner = (meta || await getExportMeta(key))?.generation || key;
   const db = await openExportDb();
   if (!db) return null;
   const tx = db.transaction('chunks', 'readonly');
-  const rec = await reqPromise(tx.objectStore('chunks').get(key + '#' + index));
+  const rec = await reqPromise(tx.objectStore('chunks').get(owner + '#' + index));
   return rec || null;
 }
 
-export async function getExportAvatars(key) {
+export async function getExportAvatars(key, meta = null) {
+  const owner = (meta || await getExportMeta(key))?.generation || key;
   const db = await openExportDb();
   if (!db) return null;
   const tx = db.transaction('avatars', 'readonly');
-  const rec = await reqPromise(tx.objectStore('avatars').get(key));
+  const rec = await reqPromise(tx.objectStore('avatars').get(owner));
   return rec?.map && typeof rec.map === 'object' ? rec.map : null;
 }
 
-export async function readExportEntry(key, { includeAvatars = false } = {}) {
-  const meta = await getExportMeta(key);
-  if (!meta) return null;
+export async function readExportEntry(key, { includeAvatars = false, meta = null } = {}) {
+  meta ||= await getExportMeta(key);
+  if (!meta || meta.pending) return null;
   if (!meta.snapshotMeta) {
     return {
       stem: meta.stem || '',
@@ -266,18 +299,20 @@ export async function readExportEntry(key, { includeAvatars = false } = {}) {
   const { unpackComment } = YTCT;
   const comments = [];
   for (let i = 0; i < (meta.chunkCount || 0); i++) {
-    const chunk = await getExportChunk(key, i);
-    if (Array.isArray(chunk?.comments)) {
-      for (const raw of chunk.comments) {
-        const unpacked = unpackComment(raw);
-        if (unpacked) comments.push(unpacked);
-      }
+    const chunk = await getExportChunk(key, i, meta);
+    if (!Array.isArray(chunk?.comments)) throw new Error('Export changed or is incomplete. Please reload it.');
+    for (const raw of chunk.comments) {
+      const unpacked = unpackComment(raw);
+      if (unpacked) comments.push(unpacked);
     }
     if (i + 1 < (meta.chunkCount || 0)) await yieldTick();
   }
-  const avatars = includeAvatars && meta.hasAvatars ? await getExportAvatars(key) : null;
+  if (comments.length !== meta.totalComments) throw new Error('Incomplete export. Please collect again.');
+  const avatars = includeAvatars && meta.hasAvatars ? await getExportAvatars(key, meta) : null;
   return {
     stem: meta.stem || '',
+    // A lazy reader must never fall through to a newer export for the same video.
+    ...(meta.hasAvatars && !includeAvatars ? { avatarKey: meta.generation || key } : {}),
     snapshot: {
       ...meta.snapshotMeta,
       ...(avatars ? { avatars } : {}),
@@ -291,10 +326,14 @@ export async function readExportEntry(key, { includeAvatars = false } = {}) {
 export async function deleteExport(key) {
   const db = await openExportDb();
   if (!db) return;
-  await deleteChunksForKey(db, key, 0);
-  const tx = db.transaction(['meta', 'avatars'], 'readwrite');
-  tx.objectStore('meta').delete(key);
-  tx.objectStore('avatars').delete(key);
+  const tx = db.transaction(stores, 'readwrite');
+  const meta = tx.objectStore('meta');
+  const request = meta.get(key);
+  request.onsuccess = () => {
+    if (!request.result) return;
+    removeData(tx, request.result.generation || key);
+    meta.delete(key);
+  };
   await txDone(tx);
 }
 
@@ -316,79 +355,33 @@ export async function listExportMetas() {
   return Array.isArray(rows) ? rows : [];
 }
 
-export async function writeExportChunk(key, index, compactComments) {
+// Older versions could leave chunks behind without any metadata at all.
+export async function sweepUnownedData() {
   const db = await openExportDb();
-  if (!db) throw new Error('IndexedDB is unavailable.');
-  const chunkRecord = { id: key + '#' + index, key, index, comments: compactComments };
-  const bytes = byteSizeOf(chunkRecord);
-  const tx = db.transaction('chunks', 'readwrite');
-  tx.objectStore('chunks').put(chunkRecord);
-  await txDone(tx);
-  return { bytes };
-}
-
-export async function writeExportAvatars(key, avatarMap) {
-  const db = await openExportDb();
-  if (!db) throw new Error('IndexedDB is unavailable.');
-  const entries = avatarMap && typeof avatarMap === 'object' ? Object.keys(avatarMap) : [];
-  if (!entries.length) {
-    const tx = db.transaction('avatars', 'readwrite');
-    tx.objectStore('avatars').delete(key);
-    await txDone(tx);
-    return { bytes: 0, hasAvatars: false };
-  }
-  const avRecord = { key, map: avatarMap };
-  const bytes = byteSizeOf(avRecord);
-  const tx = db.transaction('avatars', 'readwrite');
-  tx.objectStore('avatars').put(avRecord);
-  await txDone(tx);
-  return { bytes, hasAvatars: true };
-}
-
-export async function finalizeChunkedWrite(key, {
-  stem = '',
-  transcript = null,
-  snapshotMeta = null,
-  totalComments = 0,
-  chunkCount = 0,
-  chunkSize = CHUNK_SIZE,
-  hasAvatars = false,
-  bytes = 0,
-  pageId = '',
-  ephemeral = false,
-  tabId = null,
-} = {}) {
-  const db = await openExportDb();
-  if (!db) throw new Error('IndexedDB is unavailable.');
-  await deleteChunksForKey(db, key, chunkCount);
-  const metaRecord = {
-    key,
-    stem,
-    ...(transcript ? { transcript } : {}),
-    snapshotMeta,
-    totalComments,
-    chunkCount,
-    chunkSize,
-    hasAvatars: !!hasAvatars,
-    bytes: 0,
-    savedAt: Date.now(),
-    pageId: pageId || '',
-    ephemeral: !!ephemeral,
-    tabId: Number.isInteger(tabId) && tabId > 0 ? tabId : null,
+  if (!db) return;
+  const tx = db.transaction(stores, 'readwrite');
+  const rows = tx.objectStore('meta').getAll();
+  rows.onsuccess = () => {
+    const owners = new Set(rows.result.map((row) => row.generation || row.key));
+    for (const name of ['chunks', 'avatars']) {
+      const store = tx.objectStore(name);
+      const keys = store.getAllKeys();
+      keys.onsuccess = () => {
+        for (const key of keys.result) {
+          const owner = name === 'chunks' ? key.slice(0, key.lastIndexOf('#')) : key;
+          if (!owners.has(owner)) store.delete(key);
+        }
+      };
+    }
   };
-  const totalBytes = bytes + byteSizeOf(metaRecord);
-  metaRecord.bytes = totalBytes;
-  const tx = db.transaction('meta', 'readwrite');
-  tx.objectStore('meta').put(metaRecord);
   await txDone(tx);
-  return { bytes: totalBytes, chunkCount, totalComments, hasAvatars: !!hasAvatars };
 }
 
 export async function deleteEphemeralForTab(tabId, keepKey = '') {
   if (!Number.isInteger(tabId) || tabId <= 0) return;
   const metas = await listExportMetas();
   for (const meta of metas) {
-    if (meta.ephemeral && meta.tabId === tabId && meta.key !== keepKey) {
+    if ((meta.ephemeral || meta.pending) && meta.tabId === tabId && meta.key !== keepKey) {
       await deleteExport(meta.key).catch(() => {});
     }
   }
