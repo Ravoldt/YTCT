@@ -1465,6 +1465,7 @@
     if (!videoId) {
       return {
         type: 'unknown', chat: 'unknown', hasChat: false, chatIsReplay: false,
+        chatDisplayState: 'unknown', chatOpenOnLoad: false,
         isLiveNow: false, isUpcoming: false, isLiveContent: false,
         isPremiere: false, isPremiereNow: false, wasBroadcast: false,
       };
@@ -1489,21 +1490,30 @@
       else type = 'standard';
     }
     const isPremiere = type.includes('premiere');
+    const isPastOrStandard = type === 'past-live-stream' || type === 'past-premiere' || type === 'standard';
     let chat = 'unknown';
     let hasChat = false;
     let chatIsReplay = false;
+    let chatDisplayState = 'unknown';
+    let chatOpenOnLoad = false;
     if (initialData && typeof initialData === 'object') {
       const chatRenderer = initialData?.contents?.twoColumnWatchNextResults?.conversationBar?.liveChatRenderer || null;
       if (chatRenderer && typeof chatRenderer === 'object') {
         chatIsReplay = chatRenderer.isReplay === true;
         chat = chatIsReplay ? 'replay' : 'live';
         hasChat = true;
+        const rawDisplay = typeof chatRenderer.initialDisplayState === 'string' ? chatRenderer.initialDisplayState : '';
+        if (rawDisplay === 'LIVE_CHAT_DISPLAY_STATE_COLLAPSED') chatDisplayState = 'collapsed';
+        else if (rawDisplay === 'LIVE_CHAT_DISPLAY_STATE_EXPANDED') chatDisplayState = 'expanded';
+        else chatDisplayState = chatIsReplay || isPastOrStandard ? 'collapsed' : 'expanded';
+        chatOpenOnLoad = !chatIsReplay && !isPastOrStandard && chatDisplayState === 'expanded';
       } else {
         chat = 'none';
+        chatDisplayState = 'none';
       }
     }
     return {
-      type, chat, hasChat, chatIsReplay,
+      type, chat, hasChat, chatIsReplay, chatDisplayState, chatOpenOnLoad,
       isLiveNow, isUpcoming, isLiveContent,
       isPremiere, isPremiereNow, wasBroadcast,
     };
@@ -1516,8 +1526,9 @@
     const key = collectionSource;
     if (!key.startsWith('video:')) return;
     const info = detectVideoType(key.slice(6));
-    send({ event: 'video-type', key, videoType: info });
-    if ((info.type === 'unknown' || info.chat === 'unknown') && attempt < 5) {
+    const needsRetry = (info.type === 'unknown' || info.chat === 'unknown') && attempt < 5;
+    send({ event: 'video-type', key, videoType: { ...info, final: !needsRetry } });
+    if (needsRetry) {
       const delays = [250, 500, 900, 1400, 2200];
       videoTypeTimer = setTimeout(() => {
         if (collectionSource === key) publishVideoType(attempt + 1);

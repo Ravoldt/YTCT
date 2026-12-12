@@ -3480,10 +3480,37 @@ test('per-mode scroll memory, background Ask with local unload & unread dot, and
   assert.match(panelSrc, /const isEmptySource = !current\.entry && current\.progress\?\.status === 'empty';/);
 });
 
-test('v4.6.8: video type classification and theater exclusion cover livestreams, premieres, and chat replays', () => {
+test('v4.6.8: video type classification and theater exclusion only skip videos with an open live chat panel on page load', () => {
   const watchUrl = 'https://www.youtube.com/watch?v=testvid0001';
-  const liveChatData = { contents: { twoColumnWatchNextResults: { conversationBar: { liveChatRenderer: { isReplay: false } } } } };
-  const replayChatData = { contents: { twoColumnWatchNextResults: { conversationBar: { liveChatRenderer: { isReplay: true } } } } };
+  const liveChatExpandedData = {
+    contents: {
+      twoColumnWatchNextResults: {
+        conversationBar: { liveChatRenderer: { isReplay: false, initialDisplayState: 'LIVE_CHAT_DISPLAY_STATE_EXPANDED' } },
+      },
+    },
+  };
+  const liveChatDefaultData = { contents: { twoColumnWatchNextResults: { conversationBar: { liveChatRenderer: { isReplay: false } } } } };
+  const liveChatCollapsedData = {
+    contents: {
+      twoColumnWatchNextResults: {
+        conversationBar: { liveChatRenderer: { isReplay: false, initialDisplayState: 'LIVE_CHAT_DISPLAY_STATE_COLLAPSED' } },
+      },
+    },
+  };
+  const replayChatData = {
+    contents: {
+      twoColumnWatchNextResults: {
+        conversationBar: { liveChatRenderer: { isReplay: true, initialDisplayState: 'LIVE_CHAT_DISPLAY_STATE_COLLAPSED' } },
+      },
+    },
+  };
+  const replayChatExpandedData = {
+    contents: {
+      twoColumnWatchNextResults: {
+        conversationBar: { liveChatRenderer: { isReplay: true, initialDisplayState: 'LIVE_CHAT_DISPLAY_STATE_EXPANDED' } },
+      },
+    },
+  };
   const noChatData = { contents: { twoColumnWatchNextResults: {} } };
 
   const liveStream = YTCT.classifyVideoType({
@@ -3492,11 +3519,36 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
       videoDetails: { isLive: true, isLiveContent: true },
       microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
     },
-    initialData: liveChatData,
+    initialData: liveChatExpandedData,
   });
   assert.equal(liveStream.type, 'live-stream');
   assert.equal(liveStream.chat, 'live');
+  assert.equal(liveStream.chatOpenOnLoad, true);
   assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(liveStream), true);
+
+  const liveStreamCollapsed = YTCT.classifyVideoType({
+    url: watchUrl,
+    playerResponse: {
+      videoDetails: { isLive: true, isLiveContent: true },
+      microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
+    },
+    initialData: liveChatCollapsedData,
+  });
+  assert.equal(liveStreamCollapsed.chatDisplayState, 'collapsed');
+  assert.equal(liveStreamCollapsed.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(liveStreamCollapsed), false);
+
+  const liveStreamNoChat = YTCT.classifyVideoType({
+    url: watchUrl,
+    playerResponse: {
+      videoDetails: { isLive: true, isLiveContent: true },
+      microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
+    },
+    initialData: noChatData,
+  });
+  assert.equal(liveStreamNoChat.chat, 'none');
+  assert.equal(liveStreamNoChat.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(liveStreamNoChat), false);
 
   const livePremiere = YTCT.classifyVideoType({
     url: watchUrl,
@@ -3504,10 +3556,11 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
       videoDetails: { isLive: true, isLiveContent: false },
       microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
     },
-    initialData: liveChatData,
+    initialData: liveChatDefaultData,
   });
   assert.equal(livePremiere.type, 'live-premiere');
   assert.equal(livePremiere.isPremiere, true);
+  assert.equal(livePremiere.chatOpenOnLoad, true);
   assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(livePremiere), true);
 
   const upcomingStream = YTCT.classifyVideoType({
@@ -3516,10 +3569,22 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
       videoDetails: { isUpcoming: true, isLiveContent: true },
       playabilityStatus: { status: 'LIVE_STREAM_OFFLINE' },
     },
-    initialData: liveChatData,
+    initialData: liveChatExpandedData,
   });
   assert.equal(upcomingStream.type, 'upcoming-stream');
+  assert.equal(upcomingStream.chatOpenOnLoad, true);
   assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(upcomingStream), true);
+
+  const upcomingStreamNoChat = YTCT.classifyVideoType({
+    url: watchUrl,
+    playerResponse: {
+      videoDetails: { isUpcoming: true, isLiveContent: true },
+      playabilityStatus: { status: 'LIVE_STREAM_OFFLINE' },
+    },
+    initialData: noChatData,
+  });
+  assert.equal(upcomingStreamNoChat.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(upcomingStreamNoChat), false);
 
   const upcomingPremiere = YTCT.classifyVideoType({
     url: watchUrl,
@@ -3527,9 +3592,10 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
       videoDetails: { isUpcoming: true, isLiveContent: false },
       playabilityStatus: { status: 'LIVE_STREAM_OFFLINE' },
     },
-    initialData: liveChatData,
+    initialData: liveChatDefaultData,
   });
   assert.equal(upcomingPremiere.type, 'upcoming-premiere');
+  assert.equal(upcomingPremiere.chatOpenOnLoad, true);
   assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(upcomingPremiere), true);
 
   const pastStreamWithReplay = YTCT.classifyVideoType({
@@ -3542,7 +3608,19 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
   });
   assert.equal(pastStreamWithReplay.type, 'past-live-stream');
   assert.equal(pastStreamWithReplay.chat, 'replay');
-  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastStreamWithReplay), true);
+  assert.equal(pastStreamWithReplay.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastStreamWithReplay), false);
+
+  const pastStreamWithExpandedReplay = YTCT.classifyVideoType({
+    url: watchUrl,
+    playerResponse: {
+      videoDetails: { isLive: false, isLiveContent: true, isUpcoming: false },
+      microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: false, endTimestamp: '2026-01-01T00:00:00Z' } } },
+    },
+    initialData: replayChatExpandedData,
+  });
+  assert.equal(pastStreamWithExpandedReplay.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastStreamWithExpandedReplay), false);
 
   const pastStreamNoChat = YTCT.classifyVideoType({
     url: watchUrl,
@@ -3556,6 +3634,19 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
   assert.equal(pastStreamNoChat.chat, 'none');
   assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastStreamNoChat), false);
 
+  const pastPremiereWithReplay = YTCT.classifyVideoType({
+    url: watchUrl,
+    playerResponse: {
+      videoDetails: { isLive: false, isLiveContent: false, isUpcoming: false },
+      microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: false, endTimestamp: '2026-01-01T00:00:00Z' } } },
+    },
+    initialData: replayChatData,
+  });
+  assert.equal(pastPremiereWithReplay.type, 'past-premiere');
+  assert.equal(pastPremiereWithReplay.chat, 'replay');
+  assert.equal(pastPremiereWithReplay.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastPremiereWithReplay), false);
+
   const pastPremiere = YTCT.classifyVideoType({
     url: watchUrl,
     playerResponse: {
@@ -3565,7 +3656,8 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
     initialData: noChatData,
   });
   assert.equal(pastPremiere.type, 'past-premiere');
-  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastPremiere), true);
+  assert.equal(pastPremiere.chatOpenOnLoad, false);
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(pastPremiere), false);
 
   const standardVideo = YTCT.classifyVideoType({
     url: watchUrl,
@@ -3583,6 +3675,7 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
   });
   assert.equal(missingInitialData.type, 'standard');
   assert.equal(missingInitialData.chat, 'unknown');
+  assert.equal(YTCT.shouldExcludeFromTheaterAutoOpen(missingInitialData), false);
 
   const nonWatch = YTCT.classifyVideoType({ url: 'https://www.youtube.com/shorts/abc12345678' });
   assert.equal(nonWatch.type, 'unknown');
@@ -3594,6 +3687,10 @@ test('v4.6.8: video type classification and theater exclusion cover livestreams,
   const contentSrc = fs.readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
   assert.match(bgSrc, /excludeLiveTheater:\s*s\.excludeLiveTheater === true/);
   assert.match(ytSrc, /event:\s*'video-type'/);
+  assert.match(ytSrc, /chatOpenOnLoad/);
+  assert.match(contentSrc, /hasOpenLiveChatInDom\(/);
+  assert.match(contentSrc, /frame\.hasAttribute\('collapsed'\)/);
+  assert.match(contentSrc, /live_chat_replay/);
   assert.match(contentSrc, /isExcludedFromTheater\(/);
   assert.match(contentSrc, /shouldExcludeFromTheaterAutoOpen/);
 });

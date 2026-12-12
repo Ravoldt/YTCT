@@ -716,6 +716,7 @@ globalThis.YTCT = (() => {
         if (parsed.pathname !== '/watch' || !parsed.searchParams.get('v')) {
           return {
             type: 'unknown', chat: 'unknown', hasChat: false, chatIsReplay: false,
+            chatDisplayState: 'unknown', chatOpenOnLoad: false,
             isLiveNow: false, isUpcoming: false, isLiveContent: false,
             isPremiere: false, isPremiereNow: false, wasBroadcast: false,
           };
@@ -740,21 +741,30 @@ globalThis.YTCT = (() => {
       else type = 'standard';
     }
     const isPremiere = type.includes('premiere');
+    const isPastOrStandard = type === 'past-live-stream' || type === 'past-premiere' || type === 'standard';
     let chat = 'unknown';
     let hasChat = false;
     let chatIsReplay = false;
+    let chatDisplayState = 'unknown';
+    let chatOpenOnLoad = false;
     if (initialData && typeof initialData === 'object') {
       const chatRenderer = initialData?.contents?.twoColumnWatchNextResults?.conversationBar?.liveChatRenderer || null;
       if (chatRenderer && typeof chatRenderer === 'object') {
         chatIsReplay = chatRenderer.isReplay === true;
         chat = chatIsReplay ? 'replay' : 'live';
         hasChat = true;
+        const rawDisplay = typeof chatRenderer.initialDisplayState === 'string' ? chatRenderer.initialDisplayState : '';
+        if (rawDisplay === 'LIVE_CHAT_DISPLAY_STATE_COLLAPSED') chatDisplayState = 'collapsed';
+        else if (rawDisplay === 'LIVE_CHAT_DISPLAY_STATE_EXPANDED') chatDisplayState = 'expanded';
+        else chatDisplayState = chatIsReplay || isPastOrStandard ? 'collapsed' : 'expanded';
+        chatOpenOnLoad = !chatIsReplay && !isPastOrStandard && chatDisplayState === 'expanded';
       } else {
         chat = 'none';
+        chatDisplayState = 'none';
       }
     }
     return {
-      type, chat, hasChat, chatIsReplay,
+      type, chat, hasChat, chatIsReplay, chatDisplayState, chatOpenOnLoad,
       isLiveNow, isUpcoming, isLiveContent,
       isPremiere, isPremiereNow, wasBroadcast,
     };
@@ -762,12 +772,14 @@ globalThis.YTCT = (() => {
 
   function shouldExcludeFromTheaterAutoOpen(videoType) {
     if (!videoType || typeof videoType !== 'object') return false;
-    return videoType.isLiveNow === true
-      || videoType.isUpcoming === true
-      || videoType.isPremiere === true
-      || videoType.hasChat === true
-      || videoType.chat === 'live'
-      || videoType.chat === 'replay';
+    if (videoType.chatOpenOnLoad === true) return true;
+    if (videoType.chatOpenOnLoad === false) return false;
+    if (videoType.type === 'past-live-stream' || videoType.type === 'past-premiere' || videoType.type === 'standard') {
+      return false;
+    }
+    return videoType.chat === 'live'
+      && videoType.chatIsReplay !== true
+      && videoType.chatDisplayState !== 'collapsed';
   }
 
   return Object.freeze({ settingsDefaults, AI_SYSTEM_PROMPT, sourceKey, isMediaSource, sourceLink, formatDuration, parseLikes,

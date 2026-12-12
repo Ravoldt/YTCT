@@ -303,21 +303,34 @@
     return false;
   }
 
-  function hasLiveChatFrameInDom(videoId) {
+  function hasOpenLiveChatInDom(videoId) {
     const watch = document.querySelector('ytd-watch-flexy[video-id]');
     if (!watch || watch.getAttribute('video-id') !== videoId) return false;
-    if (watch.hasAttribute('live-chat-present') || watch.hasAttribute('live-chat-present-and-expanded')) return true;
     const frame = watch.querySelector('ytd-live-chat-frame');
-    return !!frame && !frame.hidden && frame.getAttribute('hidden') === null && !!frame.querySelector('iframe, #show-hide-button');
+    if (frame) {
+      if (frame.hidden || frame.hasAttribute('hidden') || frame.hasAttribute('collapsed')) return false;
+      const iframe = frame.querySelector('iframe#chatframe, iframe');
+      const src = iframe?.getAttribute('src') || '';
+      if (/\/live_chat_replay\b/i.test(src)) return false;
+      if (watch.hasAttribute('live-chat-present-and-expanded')) return true;
+      if (iframe) {
+        const rect = iframe.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      }
+      return false;
+    }
+    return watch.hasAttribute('live-chat-present-and-expanded');
   }
 
   function isExcludedFromTheater(current) {
     if (!excludeLiveTheater || !current?.key?.startsWith('video:')) return false;
-    if (current.videoType && shouldExcludeFromTheaterAutoOpen(current.videoType)) return true;
-    if (!current.videoType || current.videoType.chat === 'unknown' || current.videoType.type === 'unknown') {
-      if (hasLiveChatFrameInDom(current.key.slice(6))) return true;
+    const vt = current.videoType;
+    if (vt) {
+      if (shouldExcludeFromTheaterAutoOpen(vt)) return true;
+      if (vt.type === 'past-live-stream' || vt.type === 'past-premiere' || vt.type === 'standard') return false;
+      if (vt.chat !== 'unknown') return false;
     }
-    return false;
+    return hasOpenLiveChatInDom(current.key.slice(6));
   }
 
   function armTheaterOpen(current) {
@@ -327,8 +340,10 @@
       current.pendingTheaterOpen = false;
       return;
     }
-    if (excludeLiveTheater && (!current.videoType || current.videoType.type === 'unknown'
-      || (current.videoType.wasBroadcast && current.videoType.chat === 'unknown'))) {
+    const vt = current.videoType;
+    const waitingForVideoType = !vt
+      || (!vt.final && (vt.type === 'unknown' || ((vt.isLiveNow || vt.isUpcoming) && vt.chat === 'unknown')));
+    if (excludeLiveTheater && waitingForVideoType) {
       return;
     }
     if (current.pendingTheaterOpen) return;
