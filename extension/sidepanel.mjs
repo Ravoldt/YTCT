@@ -13,8 +13,8 @@ import {
   DEFAULT_LOCAL_IDLE_SECONDS, IMMEDIATE_LOCAL_UNLOAD, MAX_LOCAL_IDLE_SECONDS, PROVIDER_GROUPS, PROVIDERS,
   activeProfile, assistantLabel, defaultLlmConfig, defaultProfile, canonicalEndpoint, contextSteps,
   effectiveContextWindow, endpointUrl, formatContextLabel, isCloudManagedProvider, isLoopback, maskKey,
-  modelApprovalKey, normalizeIdleUnloadSeconds, originPattern, profileDestination, providerOrigin,
-  providerSpec, resolveModelCapabilities,
+  modelApprovalKey, normalizeIdleUnloadSeconds, normalizeSystemPrompt, originPattern, profileDestination,
+  providerOrigin, providerSpec, resolveModelCapabilities,
 } from './llm-config.mjs';
 import {
   PRICING_TTL_MS, formatMoney, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
@@ -118,6 +118,7 @@ let confirmedPartialKey = '';
 let lastTelemetry = { model: '', items: [], live: false, tested: false };
 let newCommentsCount = 0;
 let countPollTimer = null;
+let collectedTimeTimer = null;
 let countCheckInFlight = false;
 let lastCountCheckAt = 0;
 let toastTimer = null;
@@ -1384,6 +1385,7 @@ function resetView(info) {
   stopAsking();
   setUnreadAskAnswer(false);
   stopCountPolling();
+  stopCollectedTimeRefresh();
   hideRegexErrorTip();
   showToast('');
   clearTimeout(searchTimer);
@@ -1450,24 +1452,41 @@ function resetView(info) {
   else viewer.showEmpty('');
 }
 
+function stopCollectedTimeRefresh() {
+  clearInterval(collectedTimeTimer);
+  collectedTimeTimer = null;
+}
+
+function syncCollectedTimeRefresh() {
+  const active = !!state?.entry && !state.entry.streaming && !state.progress?.running && !state.directExportProgress?.running;
+  if (!active || closing || document.visibilityState === 'hidden') {
+    stopCollectedTimeRefresh();
+    return;
+  }
+  if (!collectedTimeTimer) {
+    collectedTimeTimer = setInterval(() => {
+      if (closing || document.visibilityState === 'hidden' || !state?.entry || state.entry.streaming
+        || state.progress?.running || state.directExportProgress?.running) {
+        stopCollectedTimeRefresh();
+        return;
+      }
+      const statusEl = byId('collection-status');
+      if (!statusEl) return;
+      const collected = formatCollectedTime(state.entry);
+      if (!collected) return;
+      const partial = state.entry.snapshot?.collection?.status === 'partial';
+      const limitReached = !!state.entry.snapshot?.collection?.limitReached;
+      const suffix = limitReached ? ' · size limit reached' : partial ? ' · partial' : '';
+      const nextText = collected.text + suffix;
+      if (statusEl.textContent !== nextText) statusEl.textContent = nextText;
+    }, 30000);
+  }
+}
+
 function formatCollectedTime(entry) {
   const date = YTCT.exportTimestamp(entry);
   if (!date) return null;
-  const now = new Date();
-  const sameDay = date.getFullYear() === now.getFullYear()
-    && date.getMonth() === now.getMonth()
-    && date.getDate() === now.getDate();
-  const sameYear = date.getFullYear() === now.getFullYear();
-  const formatted = sameDay
-    ? date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-    : date.toLocaleString([], {
-      ...(sameYear ? {} : { year: 'numeric' }),
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    });
-  return { text: 'Collected ' + formatted, full: date.toLocaleString() };
+  return YTCT.formatRelativeCollectedTime(date);
 }
 
 async function loadEntryFromIdb(key) {
@@ -1557,6 +1576,7 @@ function updatePageHeader() {
   if (mode === 'ai' && !job) {
     byId('ai-status').textContent = idleAiStatus();
   }
+  syncCollectedTimeRefresh();
   updateFeedToolsUi();
 }
 
@@ -1666,10 +1686,36 @@ function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvata
   startCountPolling(state, checkNow || Date.now() - collectedAt >= 60000);
 }
 
+function renderErrorContent(node, content) {
+  const text = String(content || '');
+  let pos = 0;
+  for (const match of text.matchAll(/https:\/\/[^\s<>()[\]"']+/gi)) {
+    const raw = match[0];
+    const cleaned = raw.replace(/[.,;:!?]+$/, '');
+    let safeHref = '';
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) safeHref = parsed.href;
+    } catch {}
+    if (!safeHref) continue;
+    if (match.index > pos) node.append(text.slice(pos, match.index));
+    const link = document.createElement('a');
+    link.href = safeHref;
+    link.textContent = cleaned;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.referrerPolicy = 'no-referrer';
+    node.append(link);
+    pos = match.index + cleaned.length;
+  }
+  if (pos < text.length) node.append(text.slice(pos));
+}
+
 function bubble(role, content = '') {
   const node = document.createElement('div');
   node.className = 'bubble ' + role;
-  node.textContent = content;
+  if (role === 'error' && content) renderErrorContent(node, content);
+  else node.textContent = content;
   chat.append(node);
   chat.scrollTop = chat.scrollHeight;
   return node;
@@ -3010,7 +3056,7 @@ async function ask(question) {
   const signal = task.controller.signal;
   const isCurrent = () => job === task && state === current && !signal.aborted;
   const status = (text) => { if (isCurrent()) byId('ai-status').textContent = text; };
-  const options = settings;
+  const options = { ...settings, systemPrompt: llm.systemPrompt || '' };
   let timer;
   let answerNode;
   let asked;
@@ -3249,6 +3295,7 @@ async function ask(question) {
     }).catch(() => { });
     if (!isCurrent()) return;
     const scope = [];
+    if (response.fallbackNote) scope.push(response.fallbackNote);
     if (response.context.truncated) scope.push(response.context.included.toLocaleString() + ' of ' + response.context.total.toLocaleString() + ' source rows sent');
     if (response.context.transcriptTruncated) scope.push('Transcript shortened to fit');
     if (response.context.trimmed) scope.push('Older chat turns omitted from the prompt');
@@ -3513,6 +3560,8 @@ async function showSettings() {
     const mb = value.bytes / 1000000;
     byId('cache-usage').textContent = (mb > 0 && mb < .1 ? '<0.1' : mb.toFixed(1)) + ' MB of ' + settings.cacheMB + ' MB used';
     byId('font-scale-value').textContent = settings.fontScale + '%';
+    const excludeLiveInput = config.elements.namedItem('excludeLiveTheater');
+    if (excludeLiveInput) excludeLiveInput.disabled = !settings.linkTheater;
     config.elements.namedItem('stackWindow').disabled = !settings.stackComments;
     const wpmInput = config.elements.namedItem('autoScrollWpm');
     if (wpmInput) wpmInput.disabled = !settings.autoScrollEnabled;
@@ -3643,6 +3692,27 @@ function renderProfileNameControl() {
   }
 }
 
+function setDynamicInfoTip(btnId, tipId, text) {
+  const btn = byId(btnId);
+  const tip = byId(tipId);
+  const clean = String(text || '').trim();
+  if (tip) tip.textContent = clean;
+  if (btn) btn.hidden = !clean;
+}
+
+function normalizedSystemPromptInput(raw) {
+  const clean = normalizeSystemPrompt(raw);
+  if (!clean || clean === YTCT.AI_SYSTEM_PROMPT) return '';
+  return clean;
+}
+
+function syncSystemPromptResetBtn() {
+  const input = byId('llm-system-prompt');
+  const btn = byId('llm-system-prompt-reset');
+  if (!input || !btn) return;
+  btn.disabled = normalizedSystemPromptInput(input.value) === '';
+}
+
 function formDirtyKey(values) {
   return JSON.stringify({
     label: values.label,
@@ -3653,6 +3723,7 @@ function formDirtyKey(values) {
     contextWindow: values.contextWindow,
     idleUnloadSeconds: values.idleUnloadSeconds,
     allowWebSearch: values.allowWebSearch,
+    systemPrompt: values.systemPrompt,
     pricingMode: values.pricingMode,
     pricing: values.pricing,
   });
@@ -3665,8 +3736,9 @@ function setLlmDirty(dirty) {
 
 function syncLlmDirty() {
   const values = readLlmForm();
+  const promptChanged = values.systemPrompt !== (llm.systemPrompt || '');
   if (!llmEditingId) {
-    setLlmDirty(!!(values.model || values.endpoint || values.label || values.key.trim()));
+    setLlmDirty(!!(values.model || values.endpoint || values.label || values.key.trim() || promptChanged));
     return;
   }
   const changed = llmKeyClear || !!values.key.trim() || formDirtyKey(values) !== llmSavedSnapshot;
@@ -3767,7 +3839,6 @@ function nearestStepIndex(steps, value) {
 
 function renderThinkingControls(caps, preferredValue = null) {
   const select = byId('llm-thinking');
-  const hint = byId('llm-thinking-hint');
   const previous = preferredValue ?? select.value ?? 'default';
   const thinking = caps?.thinking || { supported: null, levels: ['default', 'off', 'low', 'medium', 'high'] };
   const levels = thinking.levels?.length ? thinking.levels : ['default'];
@@ -3775,14 +3846,11 @@ function renderThinkingControls(caps, preferredValue = null) {
   select.value = levels.includes(previous) ? previous : 'default';
   select.disabled = thinking.supported === false || levels.length <= 1;
   if (thinking.supported === false) {
-    hint.textContent = 'This model does not support configurable thinking.';
-    hint.hidden = false;
+    setDynamicInfoTip('info-llm-thinking', 'tip-llm-thinking', 'This model does not support configurable thinking.');
   } else if (thinking.supported === true && levels.length <= 1) {
-    hint.textContent = 'Thinking is controlled automatically by this model.';
-    hint.hidden = false;
+    setDynamicInfoTip('info-llm-thinking', 'tip-llm-thinking', 'Thinking is controlled automatically by this model.');
   } else {
-    hint.textContent = '';
-    hint.hidden = true;
+    setDynamicInfoTip('info-llm-thinking', 'tip-llm-thinking', 'Controls reasoning effort when supported by the selected model.');
   }
 }
 
@@ -3987,23 +4055,18 @@ function renderToolsUi(provider = byId('llm-provider').value || 'cloud') {
   const spec = providerSpec(provider);
   const section = byId('llm-tools-section');
   const box = byId('llm-allow-web-search');
-  const hint = byId('llm-tools-hint');
   section.hidden = spec.local;
   if (spec.local) return;
   box.disabled = !spec.webSearchCapable;
   if (!spec.webSearchCapable) {
     box.checked = false;
-    hint.textContent = 'Not supported by this provider.';
-    hint.hidden = false;
+    setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Not supported by this provider.');
   } else if (provider === 'perplexity') {
-    hint.textContent = 'Off sends disable_search: true.';
-    hint.hidden = false;
+    setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Off sends disable_search: true.');
   } else if (provider === 'deepseek') {
-    hint.textContent = 'Declares DeepSeek web search & URL reader tools when enabled.';
-    hint.hidden = false;
+    setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Declares DeepSeek web search & URL reader tools when enabled.');
   } else {
-    hint.textContent = '';
-    hint.hidden = true;
+    setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Allows supported providers to invoke built-in web search tools when answering.');
   }
 }
 
@@ -4149,10 +4212,12 @@ function updateLlmProviderUi() {
   if (idleWrap) idleWrap.hidden = !spec.local;
   byId('llm-key').placeholder = spec.keyRequired ? 'API key' : 'Optional API key';
   if (provider === 'ollama') endpoint.value = spec.defaultEndpoint;
-  byId('llm-provider-hint').textContent = spec.help || '';
-  byId('llm-endpoint-hint').textContent = spec.defaultEndpoint
-    ? 'Default endpoint for ' + spec.label + ': ' + spec.defaultEndpoint
-    : '';
+  setDynamicInfoTip('info-llm-provider', 'tip-llm-provider', spec.help || '');
+  setDynamicInfoTip(
+    'info-llm-endpoint',
+    'tip-llm-endpoint',
+    spec.defaultEndpoint ? 'Default endpoint for ' + spec.label + ': ' + spec.defaultEndpoint : '',
+  );
   const signup = byId('llm-signup');
   if (spec.signupUrl) {
     signup.href = spec.signupUrl;
@@ -4202,6 +4267,9 @@ function fillLlmForm(profile, isNew = false) {
     }
   }
   byId('llm-allow-web-search').checked = !!draft.allowWebSearch;
+  const promptEl = byId('llm-system-prompt');
+  if (promptEl) promptEl.value = llm.systemPrompt || YTCT.AI_SYSTEM_PROMPT;
+  syncSystemPromptResetBtn();
   byId('llm-pricing-mode').value = draft.pricingMode === 'custom' ? 'custom' : 'auto';
   byId('llm-input-price').value = draft.pricing?.input ?? 0;
   byId('llm-output-price').value = draft.pricing?.output ?? 0;
@@ -4521,6 +4589,7 @@ function readLlmForm() {
       return normalizeIdleUnloadSeconds(selVal, true);
     })(),
     allowWebSearch: byId('llm-allow-web-search').checked === true,
+    systemPrompt: normalizedSystemPromptInput(byId('llm-system-prompt')?.value || ''),
     pricingMode: byId('llm-pricing-mode').value === 'custom' ? 'custom' : 'auto',
     pricing: {
       input: Math.max(0, Number(byId('llm-input-price').value) || 0),
@@ -4535,6 +4604,21 @@ function readLlmForm() {
 async function saveLlm() {
   const values = readLlmForm();
   const spec = providerSpec(values.provider);
+  const promptOnly = !llmEditingId && !values.model && !values.endpoint && !values.key.trim()
+    && values.systemPrompt !== (llm.systemPrompt || '');
+  if (promptOnly) {
+    try {
+      setLlmStatus('Saving…');
+      const result = await worker('llm-save-system-prompt', { systemPrompt: values.systemPrompt });
+      setLlmConfig(result.config);
+      syncSystemPromptResetBtn();
+      setLlmDirty(false);
+      setLlmStatus('Saved system prompt.');
+    } catch (error) {
+      setLlmStatus(error.message, true);
+    }
+    return;
+  }
   if (!values.model) {
     setLlmStatus('Enter or load a model name.', true);
     return;
@@ -4583,6 +4667,7 @@ async function saveLlm() {
       key: values.key.trim() || undefined,
       clearKey: llmKeyClear || (llmProviderChanged && !values.key.trim()),
       assistantName: '',
+      systemPrompt: values.systemPrompt,
     });
     setLlmConfig(result.config);
     llmEditingId = result.profileId;
@@ -4690,6 +4775,9 @@ function setLlmStatus(text, error = false) {
 }
 
 function closeSettings() {
+  for (const pop of dialog.querySelectorAll('.info-tip-pop')) {
+    try { if (pop.matches(':popover-open')) pop.hidePopover(); } catch {}
+  }
   clearLlmKeyReveal();
   hideGrant();
   byId('llm-key').value = '';
@@ -4908,9 +4996,13 @@ document.addEventListener('keydown', (event) => {
 }, { capture: true });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (state?.entry && !state.entry.streaming) checkNewComments(state, { minIntervalMs: 15000 });
+    if (state?.entry && !state.entry.streaming) {
+      updatePageHeader();
+      checkNewComments(state, { minIntervalMs: 15000 });
+    }
     syncAutoScrollLoop();
   } else {
+    stopCollectedTimeRefresh();
     stopAutoScrollActivity();
   }
 });
@@ -5066,6 +5158,10 @@ config.elements.namedItem('fontScale').addEventListener('input', (event) => {
   viewer.setScale(Number(event.target.value));
   resizeAskInput();
   resizeSearchInput();
+});
+config.elements.namedItem('linkTheater')?.addEventListener('change', (event) => {
+  const excludeLiveInput = config.elements.namedItem('excludeLiveTheater');
+  if (excludeLiveInput) excludeLiveInput.disabled = !event.target.checked;
 });
 config.elements.namedItem('stackComments').addEventListener('change', (event) => { config.elements.namedItem('stackWindow').disabled = !event.target.checked; });
 config.elements.namedItem('autoScrollEnabled')?.addEventListener('change', (event) => {
@@ -5261,6 +5357,18 @@ byId('llm-profile-select').addEventListener('change', (event) => {
 byId('llm-new').addEventListener('click', newLlmProfile);
 byId('llm-delete').addEventListener('click', deleteLlmProfile);
 byId('llm-save').addEventListener('click', saveLlm);
+byId('llm-system-prompt')?.addEventListener('input', () => {
+  syncSystemPromptResetBtn();
+  syncLlmDirty();
+});
+byId('llm-system-prompt-reset')?.addEventListener('click', () => {
+  const input = byId('llm-system-prompt');
+  if (!input) return;
+  input.value = YTCT.AI_SYSTEM_PROMPT;
+  syncSystemPromptResetBtn();
+  syncLlmDirty();
+  input.focus();
+});
 byId('llm-key').addEventListener('input', () => {
   if (byId('llm-key').value.trim()) {
     llmKeyClear = false;
@@ -5403,6 +5511,7 @@ window.addEventListener('pagehide', () => {
   toastTimer = null;
   toastExitTimer = null;
   stopCountPolling();
+  stopCollectedTimeRefresh();
   hideRegexErrorTip();
   killSearchWorker();
   clearLlmKeyReveal();
@@ -5412,6 +5521,146 @@ window.addEventListener('pagehide', () => {
   port?.disconnect();
 });
 
+function initInfoTooltips() {
+  const probe = document.createElement('div');
+  probe.popover = 'hint';
+  if (probe.popover !== 'hint') {
+    document.addEventListener('beforetoggle', ({ target, newState }) => {
+      if (newState === 'open' && target?.getAttribute?.('popover') === 'hint'
+        && document.querySelector(`[popovertarget="${CSS.escape(target.id)}"]`)) {
+        target.popover = 'auto';
+      }
+    }, true);
+  }
+  const ownedTriggers = new WeakSet();
+  const triggersByPopId = new Map();
+  for (const btn of document.querySelectorAll('.info-tip-btn[interestfor]')) {
+    const targetId = btn.getAttribute('interestfor');
+    const pop = targetId ? byId(targetId) : null;
+    if (!pop) continue;
+    if (!pop.hasAttribute('role')) pop.setAttribute('role', 'tooltip');
+    if (!btn.hasAttribute('aria-expanded')) {
+      btn.setAttribute('aria-expanded', String(pop.matches(':popover-open')));
+      ownedTriggers.add(btn);
+    }
+    if (!triggersByPopId.has(targetId)) triggersByPopId.set(targetId, []);
+    triggersByPopId.get(targetId).push(btn);
+  }
+  document.addEventListener('toggle', ({ target, newState }) => {
+    const list = target?.id ? triggersByPopId.get(target.id) : null;
+    if (!list) return;
+    const isOpen = newState === 'open';
+    for (const btn of list) {
+      if (ownedTriggers.has(btn)) btn.setAttribute('aria-expanded', String(isOpen));
+    }
+  }, true);
+
+  const hasNativeInterest = typeof HTMLButtonElement !== 'undefined'
+    && 'interestForElement' in HTMLButtonElement.prototype;
+  const hasNativeAnchor = typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+    && CSS.supports('position-area', 'block-start');
+
+  if (hasNativeAnchor) {
+    for (const [id, btns] of triggersByPopId.entries()) {
+      const pop = byId(id);
+      const btn = btns[0];
+      if (!pop || !btn) continue;
+      const anchorName = '--' + id;
+      btn.style.anchorName = anchorName;
+      pop.style.positionAnchor = anchorName;
+    }
+  }
+
+  function positionTipFallback(btn, pop) {
+    if (hasNativeAnchor) return;
+    const rect = btn.getBoundingClientRect();
+    const margin = 12;
+    const gap = 6;
+    pop.style.position = 'fixed';
+    pop.style.margin = '0';
+    pop.style.inset = 'auto';
+    const popRect = pop.getBoundingClientRect();
+    const width = popRect.width || 240;
+    const height = popRect.height || 40;
+    let top = rect.top - height - gap;
+    if (top < margin) top = rect.bottom + gap;
+    top = Math.max(margin, Math.min(window.innerHeight - height - margin, top));
+    let left = Math.max(margin, Math.min(window.innerWidth - width - margin, rect.left + rect.width / 2 - width / 2));
+    pop.style.top = Math.round(top) + 'px';
+    pop.style.left = Math.round(left) + 'px';
+  }
+
+  if (!hasNativeAnchor) {
+    document.addEventListener('toggle', ({ target, newState }) => {
+      if (newState !== 'open' || !target?.classList?.contains('info-tip-pop')) return;
+      const btn = triggersByPopId.get(target.id)?.[0];
+      if (btn) positionTipFallback(btn, target);
+    }, true);
+  }
+
+  if (hasNativeInterest) return;
+
+  let activePop = null;
+  let openTimer = null;
+  let closeTimer = null;
+  const clearTimers = () => {
+    clearTimeout(openTimer);
+    clearTimeout(closeTimer);
+    openTimer = null;
+    closeTimer = null;
+  };
+  const closePop = (pop) => {
+    try {
+      if (pop?.matches(':popover-open')) pop.hidePopover();
+    } catch {}
+    if (activePop === pop) activePop = null;
+  };
+  const openPop = (btn, pop) => {
+    if (!pop || !pop.textContent.trim()) return;
+    if (activePop && activePop !== pop) closePop(activePop);
+    try {
+      if (!pop.matches(':popover-open')) {
+        try { pop.showPopover({ source: btn }); } catch { pop.showPopover(); }
+      }
+      activePop = pop;
+      positionTipFallback(btn, pop);
+    } catch {}
+  };
+  for (const [id, btns] of triggersByPopId.entries()) {
+    const pop = byId(id);
+    if (!pop) continue;
+    for (const btn of btns) {
+      btn.addEventListener('mouseenter', () => {
+        clearTimers();
+        const delay = activePop ? 0 : 120;
+        openTimer = setTimeout(() => openPop(btn, pop), delay);
+      });
+      btn.addEventListener('mouseleave', () => {
+        clearTimeout(openTimer);
+        openTimer = null;
+        closeTimer = setTimeout(() => closePop(pop), 140);
+      });
+      btn.addEventListener('focus', () => {
+        clearTimers();
+        openPop(btn, pop);
+      });
+      btn.addEventListener('blur', () => {
+        clearTimers();
+        closeTimer = setTimeout(() => closePop(pop), 120);
+      });
+    }
+    pop.addEventListener('mouseenter', () => {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    });
+    pop.addEventListener('mouseleave', () => {
+      clearTimers();
+      closeTimer = setTimeout(() => closePop(pop), 120);
+    });
+  }
+}
+
+initInfoTooltips();
 populateProviderSelect();
 resetView(null);
 if (tabId > 0) {

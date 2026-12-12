@@ -305,7 +305,8 @@ fieldset select.wide-select { width: auto; max-width: 220px; }
 .bubble pre, .bubble table { display: block; width: max-content; max-width: 100%; overflow: auto; }
 .bubble :is(th,td) { padding: 4px 7px; border: 1px solid var(--rule); }
 .bubble table { border-collapse: collapse; }
-.bubble.error, .settings-error { color: var(--error); }
+.bubble.error { color: var(--error); white-space: pre-wrap; user-select: text; }
+.settings-error { color: var(--error); overflow-wrap: anywhere; white-space: pre-wrap; }
 .bubble.note { color: var(--muted); font-size: calc(12px * var(--ui-scale)); padding: 4px 0; background: transparent; }
 .thinking-block { margin-bottom: 7px; border: 1px solid var(--rule); border-radius: 7px; background: var(--page); overflow: hidden; }
 .thinking-block:last-child { margin-bottom: 0; }
@@ -411,7 +412,7 @@ dialog::backdrop { background: #0006; }
 .settings-tab:focus-visible { outline-offset: -2px; }
 .settings-panel { padding-top: 2px; }
 #settings-llm { padding: 4px 14px 15px; }
-#settings-llm .hint.error { color: var(--error); }
+#settings-llm .settings-status.error, #settings-llm .hint.error { color: var(--error); }
 #settings-llm > label, .llm-top > label, .profile-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; }
 .profile-row label { flex: 0 0 auto; white-space: nowrap; }
 .profile-control { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 5px; }
@@ -419,9 +420,15 @@ dialog::backdrop { background: #0006; }
 .profile-edit-btn { flex: 0 0 auto; width: 26px; height: 26px; }
 .profile-edit-btn svg { width: 14px; height: 14px; }
 #settings-llm fieldset label { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+#settings-llm fieldset .llm-field { display: flex; flex-direction: column; align-items: stretch; gap: 3px; padding: 4px 0; font-size: 13px; }
+#settings-llm fieldset .setting-label label { display: inline; flex-direction: initial; padding: 0; }
+#settings-llm fieldset .setting-row { padding: 4px 0; }
+#settings-llm fieldset .setting-row input[type="checkbox"] { width: auto; flex: 0 0 auto; }
 #settings-llm fieldset label.inline-check { flex-direction: row; align-items: center; justify-content: space-between; }
 #settings-llm fieldset label.inline-check input[type="checkbox"] { width: auto; flex: 0 0 auto; }
-#settings-llm input, #settings-llm select { width: 100%; box-sizing: border-box; border: 1px solid var(--rule); border-radius: 6px; padding: 4px 6px; background: var(--surface); color: var(--ink); }
+#settings-llm input, #settings-llm select, #settings-llm textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--rule); border-radius: 6px; padding: 4px 6px; background: var(--surface); color: var(--ink); }
+.system-prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0 3px; font-size: 13px; }
+#llm-system-prompt { field-sizing: content; height: auto; width: 100%; min-block-size: 5lh; max-block-size: 14lh; resize: vertical; line-height: 1.45; font-size: 12.5px; padding: 6px 8px; scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }
 .pricing-box { padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); margin: 6px 0 4px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .pricing-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
 .pricing-badge { padding: 1px 7px; border-radius: 10px; background: var(--active); color: var(--accent); font-size: 11px; font-weight: 600; }
@@ -457,7 +464,9 @@ dialog::backdrop { background: #0006; }
 .idle-control-row { display: flex; align-items: center; gap: 6px; }
 .idle-control-row select { flex: 1 1 auto; min-width: 0; }
 .idle-control-row input[type="number"] { flex: 0 0 92px; width: 92px; font-variant-numeric: tabular-nums; }
-#llm-model-status { margin: 2px 0 6px; min-height: 0; }
+#llm-status { margin: 2px 0 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
+#llm-status:empty { display: none; }
+#llm-model-status { margin: 2px 0 6px; min-height: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 #llm-model-status:empty { display: none; }
 #llm-signup { display: inline-block; color: var(--accent); margin: 2px 0 8px; }
 .llm-grant { margin: 7px 0; padding: 7px 9px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); font-size: 12px; }
@@ -465,18 +474,30 @@ dialog::backdrop { background: #0006; }
 .llm-top { position: sticky; top: 0; z-index: 2; background: var(--page); padding: 4px 14px 7px; margin: 0 -14px 4px; }
 .llm-top .button-row { margin-bottom: 4px; }
 .key-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 5px 0; }
-.key-actions .hint { flex: 1 1 100%; }
+.key-actions .settings-status, .key-actions .hint { flex: 1 1 100%; }
 .key-value { display: block; margin: 4px 0 6px; padding: 5px 6px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); font-size: 11px; overflow-wrap: anywhere; user-select: all; }
 #llm-save { float: none; }
 #settings-llm::after { content: ''; display: block; clear: both; }
 fieldset { border: 0; padding: 6px 0 12px; margin: 0 0 9px; border-bottom: 1px solid var(--rule); }
 legend { padding: 0; font-weight: 700; }
-fieldset label { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; }
+.legend-with-tip { display: inline-flex; align-items: center; gap: 5px; }
+fieldset label, .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; font-size: 13px; }
+.setting-label { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.setting-label > label { display: inline; padding: 0; font-size: inherit; }
+.setting-row input[type="checkbox"] { flex: 0 0 auto; }
+.info-tip-btn { display: inline-grid; place-items: center; width: 15px; height: 15px; padding: 0; border-radius: 50%; border: 1px solid var(--rule); background: transparent; color: var(--muted); font-size: 10px; font-weight: 700; font-style: italic; font-family: Georgia, 'Times New Roman', serif; line-height: 1; flex: 0 0 auto; cursor: help; transition: border-color .15s, color .15s, background .15s; --interest-delay-start: 0.12s; interest-delay-start: var(--interest-delay-start); --interest-delay-end: 0.12s; interest-delay-end: var(--interest-delay-end); }
+.info-tip-btn:hover, .info-tip-btn:focus-visible, .info-tip-btn:is(:interest-source, .interest-source) { border-color: var(--accent); color: var(--accent); background: var(--active); }
+dialog:has(.info-tip-btn:is(:interest-source, .interest-source)) .info-tip-btn { --interest-delay-start: 0s; }
+.info-tip-pop { max-width: min(260px, calc(100vw - 24px)); padding: 6px 9px; border: 1px solid var(--rule); border-radius: 8px; background: var(--page); color: var(--ink); font-size: 12px; font-weight: 400; line-height: 1.4; box-shadow: 0 6px 20px rgba(0, 0, 0, .24); overflow-wrap: anywhere; }
+@supports (position-area: block-start) {
+  .info-tip-pop { inset: auto; margin: 6px 12px; position-area: block-start span-all; justify-self: anchor-center; position-try-fallbacks: flip-block; }
+}
 fieldset input[type="number"], fieldset select { width: 84px; border: 1px solid var(--rule); border-radius: 6px; padding: 2px 4px; background: var(--surface); }
 fieldset .range { display: flex; align-items: center; gap: 7px; }
 fieldset input[type="range"] { width: 104px; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
 fieldset output { min-width: 38px; text-align: end; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.hint { color: var(--muted); font-size: 12px; margin: 2px 0 7px; }
+.hint, .settings-status, .settings-meta, .settings-footer-link { color: var(--muted); font-size: 12px; margin: 2px 0 7px; }
+.settings-meta:empty { display: none; }
 .settings-warn { margin: 4px 0 8px; padding: 8px 10px; border: 1px solid var(--warn-rule); border-radius: 8px; background: var(--warn-bg); color: var(--warn-ink); font-size: 12px; line-height: 1.4; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .settings-warn p { margin: 0; }
 .save-settings { float: right; }

@@ -236,6 +236,7 @@
     Object.assign(state, createCollectionState());
     resetMetadata();
     updateProgressUI(true);
+    publishVideoType(0);
   }
 
   // ------------------------------------------------------------------ capture
@@ -1412,20 +1413,107 @@
     return found;
   }
 
+  function readJsonScriptById(id) {
+    try {
+      const el = pageDoc.getElementById(id);
+      if (el?.textContent) return JSON.parse(el.textContent);
+    } catch {}
+    return null;
+  }
+
   function watchResponseFor(videoId) {
     if (!videoId) return null;
     const app = pageDoc.querySelector('ytd-app')?.data;
     const watch = pageDoc.querySelector('ytd-watch-flexy[video-id]')?.data;
-    return [app?.response, watch, pageWin.ytInitialData].find((response) =>
+    const candidates = [app?.response, watch, pageWin.ytInitialData];
+    const hit = candidates.find((response) =>
       response?.currentVideoEndpoint?.watchEndpoint?.videoId === videoId
     );
+    if (hit) return hit;
+    const scriptData = readJsonScriptById('yt-initial-data');
+    return scriptData?.currentVideoEndpoint?.watchEndpoint?.videoId === videoId ? scriptData : null;
   }
 
   function playerResponseFor(videoId) {
     if (!videoId) return null;
-    return [pageDoc.querySelector('ytd-app')?.data?.playerResponse, pageWin.ytInitialPlayerResponse].find(
-      (response) => response?.videoDetails?.videoId === videoId
-    );
+    let moviePlayerResp = null;
+    try {
+      const player = pageDoc.querySelector('ytd-watch-flexy #movie_player') || pageDoc.getElementById('movie_player');
+      moviePlayerResp = player?.getPlayerResponse?.() || null;
+    } catch {}
+    const candidates = [
+      pageDoc.querySelector('ytd-app')?.data?.playerResponse,
+      moviePlayerResp,
+      pageWin.ytInitialPlayerResponse,
+    ];
+    const hit = candidates.find((response) => response?.videoDetails?.videoId === videoId);
+    if (hit) return hit;
+    const scriptResp = readJsonScriptById('yt-initial-player-response');
+    return scriptResp?.videoDetails?.videoId === videoId ? scriptResp : null;
+  }
+
+  function detectVideoType(videoId) {
+    if (!videoId) {
+      return {
+        type: 'unknown', chat: 'unknown', hasChat: false, chatIsReplay: false,
+        isLiveNow: false, isUpcoming: false, isLiveContent: false,
+        isPremiere: false, isPremiereNow: false, wasBroadcast: false,
+      };
+    }
+    const pr = playerResponseFor(videoId);
+    const initialData = watchResponseFor(videoId);
+    const vd = pr && typeof pr === 'object' ? pr.videoDetails : null;
+    const mf = pr?.microformat?.playerMicroformatRenderer || null;
+    const lbd = mf?.liveBroadcastDetails && typeof mf.liveBroadcastDetails === 'object' ? mf.liveBroadcastDetails : null;
+    const hasPlayer = Boolean((vd && typeof vd === 'object') || lbd);
+    const isLiveNow = Boolean(lbd?.isLiveNow || vd?.isLive);
+    const isUpcoming = Boolean(vd?.isUpcoming);
+    const isLiveContent = Boolean(vd?.isLiveContent);
+    const wasBroadcast = Boolean(lbd);
+    const isPremiereNow = (isLiveNow || isUpcoming) && !isLiveContent;
+    let type = 'unknown';
+    if (hasPlayer) {
+      if (isLiveNow) type = isLiveContent ? 'live-stream' : 'live-premiere';
+      else if (isUpcoming) type = isLiveContent ? 'upcoming-stream' : 'upcoming-premiere';
+      else if (wasBroadcast) type = isLiveContent ? 'past-live-stream' : 'past-premiere';
+      else if (isLiveContent) type = 'past-live-stream';
+      else type = 'standard';
+    }
+    const isPremiere = type.includes('premiere');
+    let chat = 'unknown';
+    let hasChat = false;
+    let chatIsReplay = false;
+    if (initialData && typeof initialData === 'object') {
+      const chatRenderer = initialData?.contents?.twoColumnWatchNextResults?.conversationBar?.liveChatRenderer || null;
+      if (chatRenderer && typeof chatRenderer === 'object') {
+        chatIsReplay = chatRenderer.isReplay === true;
+        chat = chatIsReplay ? 'replay' : 'live';
+        hasChat = true;
+      } else {
+        chat = 'none';
+      }
+    }
+    return {
+      type, chat, hasChat, chatIsReplay,
+      isLiveNow, isUpcoming, isLiveContent,
+      isPremiere, isPremiereNow, wasBroadcast,
+    };
+  }
+
+  let videoTypeTimer = null;
+  function publishVideoType(attempt = 0) {
+    clearTimeout(videoTypeTimer);
+    videoTypeTimer = null;
+    const key = collectionSource;
+    if (!key.startsWith('video:')) return;
+    const info = detectVideoType(key.slice(6));
+    send({ event: 'video-type', key, videoType: info });
+    if ((info.type === 'unknown' || info.chat === 'unknown') && attempt < 5) {
+      const delays = [250, 500, 900, 1400, 2200];
+      videoTypeTimer = setTimeout(() => {
+        if (collectionSource === key) publishVideoType(attempt + 1);
+      }, delays[attempt] || 1500);
+    }
   }
 
   function watchTitleFor(videoId) {
@@ -2187,6 +2275,9 @@
       return stopCollection();
     }
     if (message.action === 'check-count') return checkReportedCount();
+    if (message.action === 'video-type') {
+      return collectionSource.startsWith('video:') ? detectVideoType(collectionSource.slice(6)) : null;
+    }
     if (message.action === 'prioritize-replies') return prioritizeReplies(message.commentId);
     if (message.action === 'direct-export') {
       return runDirectExport(String(message.exportId || crypto.randomUUID()));
@@ -2253,8 +2344,12 @@
         (error) => send({ id: message.id, key: message.key, error: String(error?.message || error).slice(0, 512) }));
     };
     bridgePort.postMessage({ event: 'ready' });
+    publishVideoType(0);
   }
   window.addEventListener('message', onBridgeInit);
   window.postMessage({ channel: 'ytct-page-ready' }, location.origin);
-  for (const event of ['yt-navigate-finish', 'yt-page-data-updated']) document.addEventListener(event, syncCollectionSource);
+  for (const event of ['yt-navigate-finish', 'yt-page-data-updated']) document.addEventListener(event, () => {
+    syncCollectionSource();
+    publishVideoType(0);
+  });
 })();

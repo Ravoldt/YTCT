@@ -54,7 +54,12 @@ async function request(path, payload, signal, relay = relayPanelChat) {
     const text = await boundedText(response, 65536).catch(() => '');
     let reason = text;
     try { reason = JSON.parse(text).error || text; } catch {}
-    throw new Error('Ollama HTTP ' + response.status + ' · ' + reason.slice(0, 400));
+    if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(reason)) {
+      reason = reason.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1000);
+    } else {
+      reason = String(reason || '').replace(/\r\n?/g, '\n').trim().slice(0, 8192);
+    }
+    throw new Error('Ollama HTTP ' + response.status + ' · ' + reason);
   }
   return response;
 }
@@ -207,7 +212,7 @@ export async function askOllama(session, history, question, settings, onChange, 
         onChange({ status: 'Retrying with the model’s default thinking setting…' });
         continue;
       }
-      if (visible || budgetScale !== 1 || !/context.{0,45}(limit|exceed|overflow|too long)|prompt.{0,45}(too long|exceed)|input length|maximum context/i.test(error.message)) throw error;
+      if (visible || budgetScale !== 1 || !/context.{0,45}(limit|exceed|overflow|too long)|prompt.{0,45}(too long|exceed)|(?:user\s+)?input.{0,30}(too long|exceed|limit|length)|tokens?\s+exceeds?\s+(?:the\s+)?max|maximum context/i.test(error.message)) throw error;
       budgetScale = 0.65;
       onChange({ status: 'Retrying with less source text…' });
       continue;

@@ -12,8 +12,8 @@ import {
 } from './export-store.mjs';
 import {
   activateLlmProfile, activeLocalProfile, activeOllamaModel, connectLlmChat, deleteLlmProfile,
-  getLlmConfig, getLlmModelInfo, listLlmModels, revealLlmKey, saveLlmProfile, testLlmConnection,
-  unloadLocalServerModel,
+  getLlmConfig, getLlmModelInfo, listLlmModels, revealLlmKey, saveLlmProfile, saveLlmSystemPrompt,
+  testLlmConnection, unloadLocalServerModel,
 } from './llm-worker.mjs';
 import { lookupPricingInWorker, PRICING_TTL_MS } from './pricing.mjs';
 import { DEFAULT_TELEMETRY_PINS } from './telemetry.mjs';
@@ -107,6 +107,7 @@ function normalizeSettings(raw = {}) {
     stackComments: s.stackComments !== false,
     stackWindow: bounded(s.stackWindow, 3, 0, 60),
     linkTheater: s.linkTheater === true,
+    excludeLiveTheater: s.excludeLiveTheater === true,
     commentSizeLimitMB: YTCT.normalizeCommentSizeLimitMB(s.commentSizeLimitMB),
     largeLimitWarned: s.largeLimitWarned === true,
     oversizedCollectSort: s.oversizedCollectSort === 'newest' ? 'newest' : 'top',
@@ -483,6 +484,7 @@ async function setVisit(tabId, key, pageId = '') {
   return {
     autoCollect: settings.autoCollect === true && isMediaSource(key) && !hasSaved,
     linkTheater: settings.linkTheater === true,
+    excludeLiveTheater: settings.excludeLiveTheater === true,
     commentSizeLimitMB: settings.commentSizeLimitMB,
     oversizedCollectSort: settings.oversizedCollectSort,
   };
@@ -609,6 +611,7 @@ async function cacheAction(message, tabId) {
           chrome.tabs.sendMessage(numericId, {
             type: 'ytct-settings',
             linkTheater: saved.linkTheater,
+            excludeLiveTheater: saved.excludeLiveTheater,
             commentSizeLimitMB: saved.commentSizeLimitMB,
             oversizedCollectSort: saved.oversizedCollectSort,
           }).catch(() => {});
@@ -1181,6 +1184,9 @@ async function handle(message, sender) {
     case 'llm-save-profile':
       if (!panelTab) throw new Error('Open the side panel to configure the LLM.');
       return saveLlmProfile(message);
+    case 'llm-save-system-prompt':
+      if (!panelTab) throw new Error('Open the side panel to configure the LLM.');
+      return saveLlmSystemPrompt(message.systemPrompt);
     case 'llm-activate':
       if (!panelTab) throw new Error('Open the side panel to configure the LLM.');
       return activateLlmProfile(message.id);

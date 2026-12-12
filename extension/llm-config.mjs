@@ -233,6 +233,12 @@ export const DEFAULT_LOCAL_CONTEXT = 32768;
 export const DEFAULT_LOCAL_IDLE_SECONDS = 120;
 export const IMMEDIATE_LOCAL_UNLOAD = -1;
 export const MAX_LOCAL_IDLE_SECONDS = 86400;
+export const MAX_SYSTEM_PROMPT_LENGTH = 16000;
+
+export function normalizeSystemPrompt(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\r\n/g, '\n').trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH);
+}
 
 export function normalizeIdleUnloadSeconds(raw, isLocal = true) {
   if (!isLocal) return 0;
@@ -322,7 +328,7 @@ export function knownModelCapabilities(provider, modelId) {
     thinking = { supported: /thinking/.test(leaf), levels: /thinking/.test(leaf) ? ['default', 'off', 'low', 'medium', 'high'] : ['default'] };
   } else if (/^deepseek-v4|^deepseek-flash/.test(leaf)) {
     contextLength = 1048576;
-    maxOutputTokens = 131072;
+    maxOutputTokens = 393216;
     thinking = { supported: true, levels: ['default', 'off', 'on'] };
   } else if (/^deepseek-reasoner|^deepseek-r1/.test(leaf)) {
     contextLength = 131072;
@@ -473,7 +479,7 @@ export function defaultProfile(provider = 'cloud') {
 }
 
 export function defaultLlmConfig() {
-  return { version: 1, activeProfileId: '', profiles: [] };
+  return { version: 1, activeProfileId: '', systemPrompt: '', profiles: [] };
 }
 
 export function normalizeProfile(raw, index = 0) {
@@ -534,7 +540,8 @@ export function normalizeLlmConfig(raw) {
   let activeProfileId = safeId(source.activeProfileId);
   if (!profiles.length) activeProfileId = '';
   else if (!profiles.some((profile) => profile.id === activeProfileId)) activeProfileId = profiles[0].id;
-  return { version: 1, activeProfileId, profiles };
+  const systemPrompt = normalizeSystemPrompt(source.systemPrompt);
+  return { version: 1, activeProfileId, systemPrompt, profiles };
 }
 
 export function activeProfile(config) {

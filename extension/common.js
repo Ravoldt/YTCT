@@ -38,7 +38,7 @@ globalThis.YTCT = (() => {
   const settingsDefaults = Object.freeze({
     format: 'markdown', shareTranscript: false, autoCollect: false, contextWindow: 32768, debugOllama: false, cacheEnabled: false,
     cacheDays: 7, cacheMB: 100, unusedCacheHours: 24, highlightBefore: 3, highlightAfter: 3, replyBatch: 10,
-    fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false,
+    fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false, excludeLiveTheater: false,
     commentSizeLimitMB: DEFAULT_COMMENT_LIMIT_MB, largeLimitWarned: false, oversizedCollectSort: 'top',
     autoScrollEnabled: false, autoScrollWpm: 200, autoScrollDurationMs: 500,
     defaultSearchMode: 'fuzzy', semanticSearchEnabled: false, semanticModel: 'arctic-xs', semanticDevice: 'auto',
@@ -611,7 +611,8 @@ globalThis.YTCT = (() => {
     const meta = session.meta;
     const transcript = settings.shareTranscript ? entry.transcript : null;
     const captionRows = transcript?.ok ? transcript.text.split('\n').map((text) => ({ text, cost: estimatedTokens(text) + 1 })) : [];
-    const system = AI_SYSTEM_PROMPT;
+    const customPrompt = typeof settings?.systemPrompt === 'string' ? settings.systemPrompt.trim() : '';
+    const system = customPrompt || AI_SYSTEM_PROMPT;
     const source = [
       '## YouTube source', sourceLink(session.key).href, meta.title, meta.channel,
       meta.publishedTime || meta.publishDateText || meta.uploadDate,
@@ -681,9 +682,97 @@ globalThis.YTCT = (() => {
     return Number.isFinite(date.getTime()) ? date : null;
   }
 
-  return Object.freeze({ settingsDefaults, sourceKey, isMediaSource, sourceLink, formatDuration, parseLikes,
+  function formatRelativeCollectedTime(dateInput, nowMs = Date.now()) {
+    const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    const ts = date.getTime();
+    if (!Number.isFinite(ts)) return null;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const diffMs = Math.max(0, now - ts);
+    const diffMin = diffMs / 60000;
+    const diffHr = diffMs / 3600000;
+    const diffDay = diffMs / 86400000;
+    let label;
+    if (diffMin < 60) {
+      const mins = Math.round(diffMin);
+      if (mins < 1) label = 'just now';
+      else if (mins >= 60) label = '1 hour ago';
+      else label = mins === 1 ? '1 minute ago' : mins + ' minutes ago';
+    } else if (diffHr < 24) {
+      const hours = Math.round(diffHr);
+      if (hours >= 24) label = '1 day ago';
+      else label = hours === 1 ? '1 hour ago' : hours + ' hours ago';
+    } else {
+      const days = Math.max(1, Math.round(diffDay));
+      label = days === 1 ? '1 day ago' : days + ' days ago';
+    }
+    return { text: 'Collected ' + label, full: date.toLocaleString() };
+  }
+
+  function classifyVideoType({ playerResponse = null, initialData = null, url = '' } = {}) {
+    if (url) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.pathname !== '/watch' || !parsed.searchParams.get('v')) {
+          return {
+            type: 'unknown', chat: 'unknown', hasChat: false, chatIsReplay: false,
+            isLiveNow: false, isUpcoming: false, isLiveContent: false,
+            isPremiere: false, isPremiereNow: false, wasBroadcast: false,
+          };
+        }
+      } catch {}
+    }
+    const vd = playerResponse && typeof playerResponse === 'object' ? playerResponse.videoDetails : null;
+    const mf = playerResponse?.microformat?.playerMicroformatRenderer || null;
+    const lbd = mf?.liveBroadcastDetails && typeof mf.liveBroadcastDetails === 'object' ? mf.liveBroadcastDetails : null;
+    const hasPlayer = Boolean((vd && typeof vd === 'object') || lbd);
+    const isLiveNow = Boolean(lbd?.isLiveNow || vd?.isLive);
+    const isUpcoming = Boolean(vd?.isUpcoming);
+    const isLiveContent = Boolean(vd?.isLiveContent);
+    const wasBroadcast = Boolean(lbd);
+    const isPremiereNow = (isLiveNow || isUpcoming) && !isLiveContent;
+    let type = 'unknown';
+    if (hasPlayer) {
+      if (isLiveNow) type = isLiveContent ? 'live-stream' : 'live-premiere';
+      else if (isUpcoming) type = isLiveContent ? 'upcoming-stream' : 'upcoming-premiere';
+      else if (wasBroadcast) type = isLiveContent ? 'past-live-stream' : 'past-premiere';
+      else if (isLiveContent) type = 'past-live-stream';
+      else type = 'standard';
+    }
+    const isPremiere = type.includes('premiere');
+    let chat = 'unknown';
+    let hasChat = false;
+    let chatIsReplay = false;
+    if (initialData && typeof initialData === 'object') {
+      const chatRenderer = initialData?.contents?.twoColumnWatchNextResults?.conversationBar?.liveChatRenderer || null;
+      if (chatRenderer && typeof chatRenderer === 'object') {
+        chatIsReplay = chatRenderer.isReplay === true;
+        chat = chatIsReplay ? 'replay' : 'live';
+        hasChat = true;
+      } else {
+        chat = 'none';
+      }
+    }
+    return {
+      type, chat, hasChat, chatIsReplay,
+      isLiveNow, isUpcoming, isLiveContent,
+      isPremiere, isPremiereNow, wasBroadcast,
+    };
+  }
+
+  function shouldExcludeFromTheaterAutoOpen(videoType) {
+    if (!videoType || typeof videoType !== 'object') return false;
+    return videoType.isLiveNow === true
+      || videoType.isUpcoming === true
+      || videoType.isPremiere === true
+      || videoType.hasChat === true
+      || videoType.chat === 'live'
+      || videoType.chat === 'replay';
+  }
+
+  return Object.freeze({ settingsDefaults, AI_SYSTEM_PROMPT, sourceKey, isMediaSource, sourceLink, formatDuration, parseLikes,
     buildMarkdown, buildJson, formatMarkdownHeader, formatMarkdownThread,
-    sanitizeName, stamp, markdownSourceKey, exportTimestamp, parseTimestampToSeconds, TIMESTAMP_PATTERN,
+    sanitizeName, stamp, markdownSourceKey, exportTimestamp, formatRelativeCollectedTime,
+    classifyVideoType, shouldExcludeFromTheaterAutoOpen, parseTimestampToSeconds, TIMESTAMP_PATTERN,
     commentTimestamps, sidebarPreview, timelineFor, activeTimestamp, activeTimestamps, commentsFromExport, commentRows,
     buildAiContext, citationLinks, outputTokenBudget, estimatedTokens, maxEntryBytes,
     COMMENT_LIMIT_TIERS, DEFAULT_COMMENT_LIMIT_MB, COMMENT_CHUNK_SIZE,

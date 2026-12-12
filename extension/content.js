@@ -3,7 +3,7 @@
   'use strict';
   const {
     sourceKey, isMediaSource, sanitizeName, stamp, formatMarkdownHeader, formatMarkdownThread,
-    DEFAULT_COMMENT_LIMIT_MB, normalizeCommentSizeLimitMB,
+    DEFAULT_COMMENT_LIMIT_MB, normalizeCommentSizeLimitMB, shouldExcludeFromTheaterAutoOpen,
   } = YTCT;
   const svgNS = 'http://www.w3.org/2000/svg';
   const documentId = crypto.randomUUID();
@@ -47,6 +47,12 @@
       return;
     }
     if (port !== bridgePort || !source || !message || message.key !== source.key || sourceKey(location.href) !== source.key) return;
+    if (message.event === 'video-type' && message.videoType && typeof message.videoType === 'object') {
+      source.videoType = message.videoType;
+      if (isExcludedFromTheater(source)) source.pendingTheaterOpen = false;
+      else armTheaterOpen(source);
+      return;
+    }
     if (message.event === 'finalize-chunk' && typeof message.transferId === 'string' && Array.isArray(message.comments)) {
       let transfer = pendingTransfers.get(message.transferId);
       if (!transfer) {
@@ -256,6 +262,7 @@
   // The comments replace the recommendations visually, without changing YouTube's layout.
   const theater = { owned: false };
   let linkTheater = false;
+  let excludeLiveTheater = false;
   let skipEnsureTheaterUntil = 0;
   let theaterTimer = null;
   let alignTimer = null;
@@ -295,14 +302,44 @@
     return false;
   }
 
+  function hasLiveChatFrameInDom(videoId) {
+    const watch = document.querySelector('ytd-watch-flexy[video-id]');
+    if (!watch || watch.getAttribute('video-id') !== videoId) return false;
+    if (watch.hasAttribute('live-chat-present') || watch.hasAttribute('live-chat-present-and-expanded')) return true;
+    const frame = watch.querySelector('ytd-live-chat-frame');
+    return !!frame && !frame.hidden && frame.getAttribute('hidden') === null && !!frame.querySelector('iframe, #show-hide-button');
+  }
+
+  function isExcludedFromTheater(current) {
+    if (!excludeLiveTheater || !current?.key?.startsWith('video:')) return false;
+    if (current.videoType && shouldExcludeFromTheaterAutoOpen(current.videoType)) return true;
+    if (!current.videoType || current.videoType.chat === 'unknown' || current.videoType.type === 'unknown') {
+      if (hasLiveChatFrameInDom(current.key.slice(6))) return true;
+    }
+    return false;
+  }
+
   function armTheaterOpen(current) {
     if (!linkTheater || !current?.mounted || !current.key.startsWith('video:')
-      || panels.size || current.theaterOpened || current.pendingTheaterOpen) return;
+      || panels.size || current.theaterOpened) return;
+    if (isExcludedFromTheater(current)) {
+      current.pendingTheaterOpen = false;
+      return;
+    }
+    if (excludeLiveTheater && (!current.videoType || current.videoType.type === 'unknown'
+      || (current.videoType.wasBroadcast && current.videoType.chat === 'unknown'))) {
+      return;
+    }
+    if (current.pendingTheaterOpen) return;
     if (theaterActive()) current.pendingTheaterOpen = true;
   }
 
   function openPanelFromTheaterGesture(enteringViaControl) {
     if (!source || panels.size) return;
+    if (isExcludedFromTheater(source)) {
+      source.pendingTheaterOpen = false;
+      return;
+    }
     source.pendingTheaterOpen = false;
     source.theaterOpened = true;
     markTheaterOwned(false);
@@ -381,8 +418,18 @@
         current.mounted = true;
         current.autoCollect = binding?.autoCollect === true;
         linkTheater = binding?.linkTheater === true;
+        excludeLiveTheater = binding?.excludeLiveTheater === true;
         if (binding?.commentSizeLimitMB) commentSizeLimitMB = normalizeCommentSizeLimitMB(binding.commentSizeLimitMB);
         if (binding?.oversizedCollectSort) oversizedCollectSort = binding.oversizedCollectSort === 'newest' ? 'newest' : 'top';
+        if (current.key.startsWith('video:') && !current.videoType) {
+          page('video-type', current).then((info) => {
+            if (source === current && info && typeof info === 'object') {
+              current.videoType = info;
+              if (isExcludedFromTheater(current)) current.pendingTheaterOpen = false;
+              else armTheaterOpen(current);
+            }
+          }).catch(() => {});
+        }
         armTheaterOpen(current);
         refresh();
         sendAll(stateForPanel());
@@ -1371,7 +1418,12 @@
     if (sender.id !== chrome.runtime.id || message?.type !== 'ytct-settings') return;
     if (typeof message.linkTheater === 'boolean') {
       linkTheater = message.linkTheater;
-      if (linkTheater) armTheaterOpen(source);
+    }
+    if (typeof message.excludeLiveTheater === 'boolean') {
+      excludeLiveTheater = message.excludeLiveTheater;
+    }
+    if (typeof message.linkTheater === 'boolean' || typeof message.excludeLiveTheater === 'boolean') {
+      if (linkTheater && !isExcludedFromTheater(source)) armTheaterOpen(source);
       else if (source) source.pendingTheaterOpen = false;
     }
     if (message.commentSizeLimitMB !== undefined) {

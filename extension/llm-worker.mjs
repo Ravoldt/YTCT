@@ -2,9 +2,9 @@
 // See licenses/LICENSE-CLINE.txt and THIRD_PARTY_NOTICES.md for attribution and changes.
 import {
   activeProfile, canonicalEndpoint, chatEndpoint, effectiveContextWindow, knownModelCapabilities,
-  maskKey, modelsEndpoint, normalizeLlmConfig, normalizeProfile, originPattern, profileDestination,
-  providerHeaders, providerKeyRequired, providerOrigin, providerSpecFor, reasoningEffort,
-  resolveModelCapabilities,
+  maskKey, modelsEndpoint, normalizeLlmConfig, normalizeProfile, normalizeSystemPrompt, originPattern,
+  profileDestination, providerHeaders, providerKeyRequired, providerOrigin, providerSpecFor,
+  reasoningEffort, resolveModelCapabilities,
 } from './llm-config.mjs';
 import { mergeOpenRouterPricing } from './pricing.mjs';
 import { relayOffscreen } from './offscreen-worker.mjs';
@@ -108,8 +108,19 @@ async function saveProfile(message) {
   if (message.assistantName !== undefined) {
     profile.name = String(message.assistantName || '').trim().slice(0, 32);
   }
+  if (message.systemPrompt !== undefined) {
+    config.systemPrompt = normalizeSystemPrompt(message.systemPrompt);
+  }
   const saved = await persist(config, keys);
   return { config: saved, profileId: profile.id };
+}
+
+export function saveLlmSystemPrompt(systemPrompt = '') {
+  return configWrite(async () => {
+    const { config, keys } = await readState();
+    config.systemPrompt = normalizeSystemPrompt(systemPrompt);
+    return { config: await persist(config, keys) };
+  });
 }
 
 export function activateLlmProfile(id) {
@@ -373,13 +384,37 @@ function scrubError(error, key) {
   return wrapped;
 }
 
-function providerError(status, raw, profile, endpoint, key) {
+const MAX_PROVIDER_ERROR_CHARS = 8192;
+
+function formatProviderErrorDetail(raw, key) {
   let detail = raw;
   try {
     const data = JSON.parse(raw);
-    detail = data?.error?.message || data?.error || data?.message || raw;
+    const candidate = data?.error?.message ?? (typeof data?.error === 'string' ? data.error : null)
+      ?? data?.message ?? (data?.error && typeof data.error === 'object' ? JSON.stringify(data.error) : null);
+    if (candidate !== null && candidate !== undefined) detail = candidate;
   } catch {}
-  detail = scrubKey(detail || '', key).replace(/\s+/g, ' ').trim().slice(0, 300);
+  let text = scrubKey(typeof detail === 'string' ? detail : String(detail ?? ''), key);
+  if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(text)) {
+    text = text
+      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 1000);
+    return text;
+  }
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, MAX_PROVIDER_ERROR_CHARS);
+}
+
+export function providerError(status, raw, profile, endpoint, key) {
+  const detail = formatProviderErrorDetail(raw, key);
   const label = profile?.label || providerSpecFor(profile).label || 'The provider';
   let message;
   if (status === 401) message = 'API key rejected by ' + label + ' (401). Check the key and try again.';
@@ -611,6 +646,20 @@ async function requestNativeGeminiChat(profile, key, messages, thinking, signal,
   throw providerError(result.status, result.raw, profile, endpoint, key);
 }
 
+function isDeepSeekTarget(profile) {
+  if (profile?.provider === 'deepseek') return true;
+  try {
+    const host = new URL(canonicalEndpoint(profile?.endpoint || '')).hostname.toLowerCase();
+    return host === 'api.deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return false;
+  }
+}
+
+function isInputTooLongError(raw) {
+  return /(?:user\s+)?input.{0,30}too long|tokens?\s+exceeds?\s+(?:the\s+)?max/i.test(String(raw || ''));
+}
+
 async function requestChat(profile, key, messages, thinking, signal, options = {}) {
   if (providerKeyRequired(profile) && !key) {
     throw new Error('Add an API key for ' + profile.label + ' in Settings → LLM.');
@@ -700,6 +749,23 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     delete body.reasoning_effort;
     result = await send();
   }
+  if (result.status === 400 && isDeepSeekTarget(profile) && Array.isArray(body.tools) && body.tools.length
+    && isInputTooLongError(result.raw)) {
+    // DeepSeek's server-side web-tools / URL-reader pipeline enforces a 32k user-input cap
+    // even on 1M-context models; try dropping URL reading first, then drop web tools to keep full context.
+    if (body.tools.length > 1 && body.tools.some((t) => t?.type === 'deepseek_read_url')) {
+      body.tools = body.tools.filter((t) => t?.type !== 'deepseek_read_url');
+      result = await send();
+    }
+    if (result.status === 400 && Array.isArray(body.tools) && body.tools.length && isInputTooLongError(result.raw)) {
+      delete body.tools;
+      result = await send();
+      if (result.response && options.requestMeta) {
+        options.requestMeta.webSearchDisabled = true;
+        options.requestMeta.fallbackNote = 'DeepSeek’s web tools limit input to 32k tokens; sent without web search to keep full context.';
+      }
+    }
+  }
   if (result.status === 400 && profile.provider === 'deepseek' && Array.isArray(body.tools) && body.tools.length === 2
     && /tool|deepseek_read_url|deepseek_web_search|invalid|unsupported|not supported/i.test(result.raw)) {
     body.tools = [{ type: 'deepseek_web_search' }];
@@ -720,7 +786,8 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     result = await send();
   }
   if (result.status === 400 && (body.max_tokens || body.max_completion_tokens)
-    && /max_tokens|max_completion_tokens|maximum context|exceed|too large|must be less|range/i.test(result.raw)) {
+    && (/max_tokens|max_completion_tokens/i.test(result.raw)
+      || (!isInputTooLongError(result.raw) && /maximum context|exceed|too large|must be less|range/i.test(result.raw)))) {
     delete body.max_tokens;
     delete body.max_completion_tokens;
     result = await send();
@@ -1403,9 +1470,11 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
         for (const u of extractUrlsFromText(msg?.content)) promptUrls.add(u);
       }
     }
+    const requestMeta = {};
     const response = await requestChat(profile, key, messages, thinking, signal, {
-      allowWebSearch: effectiveAllowWebSearch, maxOutputTokens, contextWindow,
+      allowWebSearch: effectiveAllowWebSearch, maxOutputTokens, contextWindow, requestMeta,
     });
+    const streamAllowWebSearch = effectiveAllowWebSearch && !requestMeta.webSearchDisabled;
     let last = 0;
     const reader = await readStream(response, signal, (state) => {
       if (!firstTokenAt && (state.content || state.thinking)) firstTokenAt = performance.now();
@@ -1419,7 +1488,7 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
         thinkingText: state.thinkingText,
         usage: state.usage,
       });
-    }, { allowWebSearch: effectiveAllowWebSearch, promptUrls });
+    }, { allowWebSearch: streamAllowWebSearch, promptUrls });
     signal.throwIfAborted();
     if (!reader.done && !reader.finish) throw new Error('The provider stream ended before the model finished. Try again.');
     if (!reader.content.trim() && !reader.thinking) {
@@ -1444,6 +1513,7 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
       model: reader.model,
       serviceTier: reader.serviceTier,
       toolsInfo: reader.toolsInfo,
+      ...(requestMeta.fallbackNote ? { fallbackNote: requestMeta.fallbackNote } : {}),
       finish: reader.finish,
     });
   } catch (error) {

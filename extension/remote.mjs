@@ -1,7 +1,39 @@
 // Panel-side client for OpenAI-compatible providers. Credentials are handled in extension background contexts.
 import { profileDestination } from './llm-config.mjs';
 export function isContextError(message) {
-  return /maximum context|context.{0,45}(limit|exceed|overflow|too long)|prompt.{0,45}(too long|exceed)|input length/i.test(String(message || ''));
+  return /maximum context|context.{0,45}(limit|exceed|overflow|too long)|prompt.{0,45}(too long|exceed)|(?:user\s+)?input.{0,30}(too long|exceed|limit|length)|tokens?\s+exceeds?\s+(?:the\s+)?max/i.test(String(message || ''));
+}
+
+export function parseReportedTokenLimit(message) {
+  const text = String(message || '');
+  const toInt = (raw) => {
+    const n = Math.floor(Number(String(raw || '').replace(/,/g, '')));
+    return Number.isFinite(n) && n >= 1024 ? n : 0;
+  };
+  let m = /(\d[\d,]*)\s*tokens?\s+exceeds?\s+(?:the\s+)?max(?:imum)?\s*(?:of\s+)?(\d[\d,]*)\s*tokens?/i.exec(text);
+  if (m) {
+    const actual = toInt(m[1]);
+    const limit = toInt(m[2]);
+    if (limit) return { limit, actual };
+  }
+  m = /maximum context length is\s+(\d[\d,]*)\s*tokens?(?:[\s\S]{0,120}?resulted in\s+(\d[\d,]*)\s*tokens?)?/i.exec(text);
+  if (m) {
+    const limit = toInt(m[1]);
+    const actual = toInt(m[2]);
+    if (limit) return { limit, actual };
+  }
+  m = /(?:prompt|input)[^.\n]{0,40}?(\d[\d,]*)\s*tokens?[^.\n]{0,60}?(?:max(?:imum)?|limit(?:\s+of)?|model with)\s*(\d[\d,]*)\s*tokens?/i.exec(text);
+  if (m) {
+    const actual = toInt(m[1]);
+    const limit = toInt(m[2]);
+    if (limit) return { limit, actual };
+  }
+  m = /(?:exceeds?\s+(?:the\s+)?(?:max(?:imum)?|limit)(?:\s+of)?|max(?:imum)?\s+(?:input|context|prompt)?\s*(?:length|limit)?\s*(?:is|of)?)\s*(\d[\d,]*)\s*tokens?/i.exec(text);
+  if (m) {
+    const limit = toInt(m[1]);
+    if (limit) return { limit, actual: 0 };
+  }
+  return null;
 }
 
 export function messageTokens(messages) {
@@ -75,6 +107,7 @@ function streamRemote(payload, signal, onUpdate) {
           model: message.model || '',
           serviceTier: message.serviceTier || '',
           toolsInfo: message.toolsInfo || null,
+          fallbackNote: typeof message.fallbackNote === 'string' ? message.fallbackNote : '',
           finish,
         });
       } else if (message?.type === 'error') {
@@ -94,11 +127,16 @@ function streamRemote(payload, signal, onUpdate) {
 }
 
 export async function askRemote(session, history, question, settings, profile, onChange, signal) {
+  let effectiveContext = Math.max(1024, Math.floor(Number(session.contextWindow) || 32768));
   let budgetScale = 1;
+  let contextRetries = 0;
   let thinking = profile.thinking || 'default';
   let retriedThinking = false;
   for (;;) {
-    const context = YTCT.buildAiContext(session, history, question, settings, budgetScale);
+    const activeSession = effectiveContext === session.contextWindow
+      ? session
+      : { ...session, contextWindow: effectiveContext };
+    const context = YTCT.buildAiContext(activeSession, history, question, settings, budgetScale);
     // Ollama accepts inline images; OpenAI-compatible chat requests get text only.
     const messages = context.messages.map((message) => ({ role: message.role, content: message.content }));
     let visible = false;
@@ -110,16 +148,34 @@ export async function askRemote(session, history, question, settings, profile, o
         messages,
         thinking,
         maxOutputTokens: Number(session.maxOutputTokens) || Number(profile.maxOutputTokens) || 0,
-        contextWindow: Number(session.contextWindow) || 0,
+        contextWindow: effectiveContext,
       }, signal, (update) => {
         if (String(update.content || '').trim()) visible = true;
         onChange({ content: update.content, thinking: update.thinking, thinkingText: update.thinkingText || '', usage: update.usage, links: context.links });
       });
     } catch (error) {
       signal.throwIfAborted();
-      if (visible || budgetScale !== 1 || !isContextError(error.message)) throw error;
-      budgetScale = 0.65;
-      onChange({ status: 'Retrying with less source text…' });
+      if (visible || contextRetries >= 2 || !isContextError(error.message)) throw error;
+      contextRetries++;
+      const reported = parseReportedTokenLimit(error.message);
+      const sentEstimated = messageTokens(messages);
+      if (reported?.limit >= 1024) {
+        effectiveContext = Math.min(effectiveContext, reported.limit);
+        if (reported.actual > reported.limit && sentEstimated > 0) {
+          const estPerActual = sentEstimated / reported.actual;
+          budgetScale = Math.max(0.25, Math.min(0.95, Number((estPerActual * 0.95).toFixed(3))));
+        } else {
+          budgetScale = contextRetries === 1 ? 0.9 : 0.65;
+        }
+        onChange({ status: 'Retrying to fit ' + reported.limit.toLocaleString() + '-token limit…' });
+      } else if (sentEstimated > 0 && sentEstimated < effectiveContext * 0.6) {
+        effectiveContext = Math.max(2048, Math.floor(sentEstimated * 0.85));
+        budgetScale = 0.85;
+        onChange({ status: 'Retrying with less source text…' });
+      } else {
+        budgetScale = Number((budgetScale * 0.65).toFixed(3));
+        onChange({ status: 'Retrying with less source text…' });
+      }
       continue;
     }
     if (result.content.trim()) {
@@ -134,6 +190,7 @@ export async function askRemote(session, history, question, settings, profile, o
         model: result.model,
         serviceTier: result.serviceTier,
         toolsInfo: result.toolsInfo,
+        fallbackNote: result.fallbackNote || '',
         finish: result.finish,
         metrics: {
           done_reason: result.finish,

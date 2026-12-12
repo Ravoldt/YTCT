@@ -257,7 +257,22 @@
         <fieldset>
           <legend>Comments</legend>
           <label>Auto-collect comments after page load <input name="autoCollect" type="checkbox"></label>
-          <label>Link side panel with theater mode (T) <input name="linkTheater" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-link-theater">Link side panel with theater mode (T)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-link-theater" popovertarget="tip-link-theater" popovertargetaction="show" aria-label="More about linking theater mode">i</button>
+              <div id="tip-link-theater" class="info-tip-pop" popover="hint" role="tooltip">When enabled, toggling theater mode opens and closes the side panel.</div>
+            </span>
+            <input id="s-link-theater" name="linkTheater" type="checkbox">
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-exclude-live-theater">Exclude livestreams &amp; chat replays</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-exclude-live-theater" popovertarget="tip-exclude-live-theater" popovertargetaction="show" aria-label="More about excluding livestreams and chat replays">i</button>
+              <div id="tip-exclude-live-theater" class="info-tip-pop" popover="hint" role="tooltip">Disables theater auto-open for livestreams, premieres, and videos that have a live chat or live chat replay available.</div>
+            </span>
+            <input id="s-exclude-live-theater" name="excludeLiveTheater" type="checkbox">
+          </div>
           <label>Replies per click (0 = all) <input name="replyBatch" type="number" min="0" max="10000"
               required></label>
           <label>Text scale
@@ -266,41 +281,81 @@
               <output id="font-scale-value" for="font-scale">100%</output>
             </span>
           </label>
-          <label>Highlight before timestamp (seconds) <input name="highlightBefore" type="number" min="0" max="120"
-              required></label>
-          <label>Highlight after timestamp (seconds) <input name="highlightAfter" type="number" min="0" max="120"
-              required></label>
-          <label>Stack nearby timestamped comments <input name="stackComments" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-highlight-before">Highlight before timestamp (seconds)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-highlight-before" popovertarget="tip-highlight-before" popovertargetaction="show" aria-label="More about highlight before timestamp">i</button>
+              <div id="tip-highlight-before" class="info-tip-pop" popover="hint" role="tooltip">Measured in real seconds regardless of playback speed.</div>
+            </span>
+            <input id="s-highlight-before" name="highlightBefore" type="number" min="0" max="120" required>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-highlight-after">Highlight after timestamp (seconds)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-highlight-after" popovertarget="tip-highlight-after" popovertargetaction="show" aria-label="More about highlight after timestamp">i</button>
+              <div id="tip-highlight-after" class="info-tip-pop" popover="hint" role="tooltip">Measured in real seconds regardless of playback speed.</div>
+            </span>
+            <input id="s-highlight-after" name="highlightAfter" type="number" min="0" max="120" required>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-stack-comments">Stack nearby timestamped comments</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-stack-comments" popovertarget="tip-stack-comments" popovertargetaction="show" aria-label="More about stacking timestamped comments">i</button>
+              <div id="tip-stack-comments" class="info-tip-pop" popover="hint" role="tooltip">Groups timestamped comments within the stack window into an expandable card stack.</div>
+            </span>
+            <input id="s-stack-comments" name="stackComments" type="checkbox">
+          </div>
           <label>Stack window (seconds) <input name="stackWindow" type="number" min="0" max="60" required></label>
-          <label>Auto-scroll comments (outside timestamp mode) <input name="autoScrollEnabled" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-auto-scroll">Auto-scroll comments (outside timestamp mode)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-auto-scroll" popovertarget="tip-auto-scroll" popovertargetaction="show" aria-label="More about auto-scrolling comments">i</button>
+              <div id="tip-auto-scroll" class="info-tip-pop" popover="hint" role="tooltip">Smoothly steps through comments outside timestamp mode. Pauses briefly when you scroll, click, or open a menu.</div>
+            </span>
+            <input id="s-auto-scroll" name="autoScrollEnabled" type="checkbox">
+          </div>
           <label>Auto-scroll reading speed (WPM) <input name="autoScrollWpm" type="number" min="60" max="600" step="10"
               required></label>
           <label>Auto-scroll transition duration (ms) <input name="autoScrollDurationMs" type="number" min="100" max="2000" step="50"
               required></label>
-          <label>In-panel comment limit
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="comment-size-limit">In-panel comment limit</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-comment-size-limit" popovertarget="tip-comment-size-limit" popovertargetaction="show" aria-label="More about in-panel comment limit">i</button>
+              <div id="tip-comment-size-limit" class="info-tip-pop" popover="hint" role="tooltip">Maximum comment data kept in the side panel. Direct file exports bypass this limit without loading all comments into memory.</div>
+            </span>
             <select id="comment-size-limit" name="commentSizeLimitMB" class="wide-select">
               <option value="15">15 MiB (Default · up to 75k)</option>
               <option value="32">32 MiB (Large · up to 160k)</option>
               <option value="48">48 MiB (High RAM · up to 240k)</option>
             </select>
-          </label>
+          </div>
           <div id="comment-limit-warning" class="settings-warn" role="alert" hidden>
             <p>Higher in-panel limits use more memory and can slow down search or scrolling on low-end devices. Direct file exports already bypass this limit without loading all comments into the panel.</p>
             <button type="button" id="ack-large-limit" class="mini-btn">Got it</button>
           </div>
-          <label>When comments exceed limit
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="oversized-collect-sort">When comments exceed limit</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-oversized-sort" popovertarget="tip-oversized-sort" popovertargetaction="show" aria-label="More about oversized collection sort">i</button>
+              <div id="tip-oversized-sort" class="info-tip-pop" popover="hint" role="tooltip">Sets which sort order is prioritized when a video has more comments than the in-panel limit.</div>
+            </span>
             <select id="oversized-collect-sort" name="oversizedCollectSort" class="wide-select">
               <option value="top">Top comments (Default)</option>
               <option value="newest">Newest comments</option>
             </select>
-          </label>
-          <p class="hint">Highlight times are measured in real seconds regardless of playback speed. When theater mode
-            linking is on, toggling theater mode opens and closes the side panel. Auto-scroll pauses briefly when you
-            scroll, click, or open a menu.</p>
+          </div>
         </fieldset>
         <fieldset>
           <legend>Assistant</legend>
-          <label>Allow Ask to send the video transcript <input name="shareTranscript" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-share-transcript">Allow Ask to send the video transcript</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-share-transcript" popovertarget="tip-share-transcript" popovertargetaction="show" aria-label="More about sending video transcript">i</button>
+              <div id="tip-share-transcript" class="info-tip-pop" popover="hint" role="tooltip">Includes YouTube captions in Ask prompts when a transcript is available for the video.</div>
+            </span>
+            <input id="s-share-transcript" name="shareTranscript" type="checkbox">
+          </div>
         </fieldset>
         <fieldset>
           <legend>Exports</legend>
@@ -308,22 +363,33 @@
               <option value="markdown">Markdown</option>
               <option value="json">JSON</option>
             </select></label>
-          <label>Keep copies in browser storage <input name="cacheEnabled" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-cache-enabled">Keep copies in browser storage</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-cache-enabled" popovertarget="tip-cache-enabled" popovertargetaction="show" aria-label="More about caching exports in browser storage">i</button>
+              <div id="tip-cache-enabled" class="info-tip-pop" popover="hint" role="tooltip">Caches collected comments locally so they reload right away. Saved copies can outlast a YouTube account change; load them only from a browser profile you trust.</div>
+            </span>
+            <input id="s-cache-enabled" name="cacheEnabled" type="checkbox">
+          </div>
           <label>Keep exports (days) <input name="cacheDays" type="number" min="1" max="3650" required></label>
-          <label>Unused exports (hours after leaving) <input name="unusedCacheHours" type="number" min="1" max="8760"
-              required></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-unused-cache-hours">Unused exports (hours after leaving)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-unused-cache-hours" popovertarget="tip-unused-cache-hours" popovertargetaction="show" aria-label="More about unused exports retention">i</button>
+              <div id="tip-unused-cache-hours" class="info-tip-pop" popover="hint" role="tooltip">How long auto-collected exports that you never opened are kept after leaving the page.</div>
+            </span>
+            <input id="s-unused-cache-hours" name="unusedCacheHours" type="number" min="1" max="8760" required>
+          </div>
           <label>Cache limit (MB) <input name="cacheMB" type="number" min="1" max="1000" required></label>
-          <p id="cache-usage" class="hint" role="status"></p>
+          <p id="cache-usage" class="settings-status" role="status"></p>
           <button type="button" id="import-export" class="pill">Open Markdown or JSON export</button>
           <button type="button" id="load-saved-export" class="pill">Load saved export</button>
           <button type="button" id="export-full-settings" class="pill">Stream full export to file</button>
           <button type="button" id="clear-cache" class="pill">Clear saved exports</button>
           <button type="button" id="collect-fresh" class="pill">Collect fresh comments</button>
-          <p class="hint">Saved copies can outlast a YouTube account change. Load them only from a browser profile you
-            trust.</p>
           <input id="import-file" type="file" accept=".md,.markdown,.json" hidden>
         </fieldset>
-        <p class="hint"><a href="privacy.html" target="_blank" rel="noopener">Privacy policy</a></p>
+        <p class="settings-footer-link"><a href="privacy.html" target="_blank" rel="noopener">Privacy policy</a></p>
         <p id="settings-error" class="settings-error" role="status" hidden></p>
         <button type="submit" class="pill primary save-settings">Save settings</button>
       </div>
@@ -331,19 +397,29 @@
       <div id="settings-search" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-search" hidden>
         <fieldset>
           <legend>Text search</legend>
-          <label>Default search mode
-            <select name="defaultSearchMode">
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-default-search-mode">Default search mode</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-default-search-mode" popovertarget="tip-default-search-mode" popovertargetaction="show" aria-label="More about default search mode">i</button>
+              <div id="tip-default-search-mode" class="info-tip-pop" popover="hint" role="tooltip">Fuzzy mode tolerates small spelling mistakes on words of 4+ characters without noisy subsequence matches.</div>
+            </span>
+            <select id="s-default-search-mode" name="defaultSearchMode">
               <option value="fuzzy">Fuzzy</option>
               <option value="exact">Exact</option>
               <option value="semantic">Semantic</option>
             </select>
-          </label>
-          <p class="hint">Fuzzy mode tolerates small spelling mistakes on words of 4+ characters without noisy subsequence matches.</p>
+          </div>
         </fieldset>
         <fieldset>
           <legend>Semantic search</legend>
-          <label>Enable local semantic search <input name="semanticSearchEnabled" type="checkbox"></label>
-          <p class="hint">Off by default. Enabling downloads a small quantized embedding model from Hugging Face and the ONNX WebAssembly runtime on first use, cached locally in browser storage. Comments stay on your device.</p>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-semantic-enabled">Enable local semantic search</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-semantic-enabled" popovertarget="tip-semantic-enabled" popovertargetaction="show" aria-label="More about local semantic search">i</button>
+              <div id="tip-semantic-enabled" class="info-tip-pop" popover="hint" role="tooltip">Off by default. Enabling downloads a small quantized embedding model from Hugging Face and the ONNX WebAssembly runtime on first use, cached locally in browser storage. Comments stay on your device.</div>
+            </span>
+            <input id="s-semantic-enabled" name="semanticSearchEnabled" type="checkbox">
+          </div>
           <label>Embedding model
             <select name="semanticModel" class="wide-select">
               <option value="arctic-xs">Fast English · arctic-embed-xs (~23 MB)</option>
@@ -351,31 +427,36 @@
               <option value="e5-multi">Multilingual · multilingual-e5-small (~118 MB)</option>
             </select>
           </label>
-          <label>Compute device
-            <select name="semanticDevice" class="wide-select">
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-semantic-device">Compute device</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-semantic-device" popovertarget="tip-semantic-device" popovertargetaction="show" aria-label="More about semantic compute device">i</button>
+              <div id="tip-semantic-device" class="info-tip-pop" popover="hint" role="tooltip">Auto uses WebGPU when supported and falls back to CPU (WASM).</div>
+            </span>
+            <select id="s-semantic-device" name="semanticDevice" class="wide-select">
               <option value="auto">Auto (WebGPU, fallback CPU)</option>
               <option value="wasm">CPU only (WASM)</option>
             </select>
-          </label>
-          <p id="search-cache-usage" class="hint" role="status">Checking embedding cache…</p>
+          </div>
+          <p id="search-cache-usage" class="settings-status" role="status">Checking embedding cache…</p>
           <div class="button-row search-cache-actions">
             <button type="button" id="clear-indexed-comments" class="pill">Clear indexed comments</button>
             <button type="button" id="clear-downloaded-models" class="pill">Clear downloaded models</button>
           </div>
         </fieldset>
         <fieldset>
-          <legend>Saved filter presets</legend>
+          <legend class="legend-with-tip">
+            <span>Saved filter presets</span>
+            <button type="button" class="info-tip-btn" interestfor="tip-saved-presets" popovertarget="tip-saved-presets" popovertargetaction="show" aria-label="More about saved filter presets">i</button>
+            <div id="tip-saved-presets" class="info-tip-pop" popover="hint" role="tooltip">Presets are never auto-loaded. Apply them manually from the Filters drawer.</div>
+          </legend>
           <div id="settings-presets-list"></div>
-          <p class="hint">Presets are never auto-loaded. Apply them manually from the Filters drawer.</p>
         </fieldset>
         <button type="submit" class="pill primary save-settings">Save settings</button>
       </div>
     </form>
 
     <div id="settings-llm" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-llm" hidden>
-      <p class="hint">API keys are saved in this browser profile and sent to the configured endpoint. Local server
-        models populate automatically when host access is granted. Load models sends a model-list request. Test also
-        sends a short sample prompt to compatible endpoints.</p>
       <div class="llm-top">
         <div class="profile-row">
           <label for="llm-profile-select" id="llm-profile-label">Profile</label>
@@ -395,7 +476,7 @@
           <button type="button" id="llm-test" class="pill" title="Test connection">Test</button>
           <button type="button" id="llm-save" class="pill" title="Save LLM settings">Save</button>
         </div>
-        <p id="llm-status" class="hint" role="status"></p>
+        <p id="llm-status" class="settings-status" role="status"></p>
         <div id="llm-grant" class="llm-grant" hidden>
           <p id="llm-grant-text"></p>
           <button type="button" id="llm-grant-button" class="pill primary">Grant network access</button>
@@ -404,34 +485,61 @@
 
       <fieldset>
         <legend id="llm-form-title">New profile</legend>
-        <label>Provider
+        <div class="llm-field">
+          <span class="setting-label">
+            <label for="llm-provider">Provider</label>
+            <button type="button" id="info-llm-provider" class="info-tip-btn" interestfor="tip-llm-provider" popovertarget="tip-llm-provider" popovertargetaction="show" aria-label="More about selected provider" hidden>i</button>
+            <div id="tip-llm-provider" class="info-tip-pop" popover="hint" role="tooltip"></div>
+          </span>
           <select id="llm-provider">
             <option value="cloud">Custom OpenAI-compatible</option>
           </select>
-        </label>
-        <p id="llm-provider-hint" class="hint"></p>
-        <label>Base URL <input id="llm-endpoint" type="text" maxlength="400" autocomplete="off" spellcheck="false"
-            placeholder="https://api.example.com/v1"></label>
-        <label>Model
+        </div>
+        <div class="llm-field">
+          <span class="setting-label">
+            <label for="llm-endpoint">Base URL</label>
+            <button type="button" id="info-llm-endpoint" class="info-tip-btn" interestfor="tip-llm-endpoint" popovertarget="tip-llm-endpoint" popovertargetaction="show" aria-label="More about base URL" hidden>i</button>
+            <div id="tip-llm-endpoint" class="info-tip-pop" popover="hint" role="tooltip"></div>
+          </span>
+          <input id="llm-endpoint" type="text" maxlength="400" autocomplete="off" spellcheck="false"
+            placeholder="https://api.example.com/v1">
+        </div>
+        <div class="llm-field">
+          <span class="setting-label">
+            <label for="llm-model">Model</label>
+            <button type="button" class="info-tip-btn" interestfor="tip-llm-model" popovertarget="tip-llm-model" popovertargetaction="show" aria-label="More about model selection">i</button>
+            <div id="tip-llm-model" class="info-tip-pop" popover="hint" role="tooltip">Local server models populate automatically once host access is granted. Load models queries the endpoint’s model list; Test also sends a short sample prompt to compatible endpoints.</div>
+          </span>
           <span class="model-row">
             <input id="llm-model" maxlength="160" autocomplete="off" spellcheck="false" list="llm-model-options"
               placeholder="model-id">
             <button type="button" id="llm-load-models" class="pill">Load models</button>
           </span>
-        </label>
+        </div>
         <datalist id="llm-model-options"></datalist>
-        <p id="llm-model-status" class="hint" role="status"></p>
-        <label>API key <input id="llm-key" type="password" maxlength="4096" autocomplete="new-password"
-            placeholder="API key"></label>
+        <p id="llm-model-status" class="settings-status" role="status"></p>
+        <div class="llm-field">
+          <span class="setting-label">
+            <label for="llm-key">API key</label>
+            <button type="button" class="info-tip-btn" interestfor="tip-llm-key" popovertarget="tip-llm-key" popovertargetaction="show" aria-label="More about API key storage">i</button>
+            <div id="tip-llm-key" class="info-tip-pop" popover="hint" role="tooltip">Saved in this browser profile and sent only to the configured endpoint.</div>
+          </span>
+          <input id="llm-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="API key">
+        </div>
         <div class="key-actions">
-          <span id="llm-key-mask" class="hint">No saved key</span>
+          <span id="llm-key-mask" class="settings-status">No saved key</span>
           <button type="button" id="llm-reveal" class="pill">Reveal</button>
           <button type="button" id="llm-copy" class="pill">Copy</button>
           <button type="button" id="llm-clear-key" class="pill">Clear key</button>
         </div>
         <code id="llm-key-value" class="key-value" hidden></code>
-        <a id="llm-signup" class="hint" target="_blank" rel="noopener noreferrer" hidden>Get an API key</a>
-        <label>Thinking level
+        <a id="llm-signup" class="settings-footer-link" target="_blank" rel="noopener noreferrer" hidden>Get an API key</a>
+        <div class="llm-field">
+          <span class="setting-label">
+            <label for="llm-thinking">Thinking level</label>
+            <button type="button" id="info-llm-thinking" class="info-tip-btn" interestfor="tip-llm-thinking" popovertarget="tip-llm-thinking" popovertargetaction="show" aria-label="More about thinking level">i</button>
+            <div id="tip-llm-thinking" class="info-tip-pop" popover="hint" role="tooltip">Controls reasoning effort when supported by the selected model.</div>
+          </span>
           <select id="llm-thinking">
             <option value="default">Default (model setting)</option>
             <option value="off">Off</option>
@@ -439,12 +547,15 @@
             <option value="medium">Medium</option>
             <option value="high">High</option>
           </select>
-        </label>
-        <p id="llm-thinking-hint" class="hint" hidden></p>
+        </div>
         <div id="llm-context-section" class="llm-context-section">
-          <p id="llm-context-auto" class="hint" hidden></p>
+          <p id="llm-context-auto" class="settings-meta" hidden></p>
           <div id="llm-context-manual" hidden>
-            <label for="llm-context">Context limit (tokens)</label>
+            <span class="setting-label">
+              <label for="llm-context">Context limit (tokens)</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-llm-context" popovertarget="tip-llm-context" popovertargetaction="show" aria-label="More about context limit">i</button>
+              <div id="tip-llm-context" class="info-tip-pop" popover="hint" role="tooltip">Maximum tokens sent to local or custom models. Pick a preset stop or enter an exact token count.</div>
+            </span>
             <div class="context-controls">
               <div class="context-slider-wrap">
                 <input id="llm-context-slider" type="range" min="0" max="6" step="1" aria-label="Context limit preset">
@@ -453,10 +564,15 @@
               <input id="llm-context" type="number" min="1024" max="2097152" step="1"
                 aria-label="Exact context limit in tokens">
             </div>
-            <p id="llm-context-hint" class="hint"></p>
+            <p id="llm-context-hint" class="settings-meta"></p>
           </div>
         </div>
-        <label id="llm-idle-wrap" hidden>Unload model from VRAM
+        <div id="llm-idle-wrap" class="llm-field" hidden>
+          <span class="setting-label">
+            <label for="llm-idle-unload">Unload model from VRAM</label>
+            <button type="button" class="info-tip-btn" interestfor="tip-llm-idle" popovertarget="tip-llm-idle" popovertargetaction="show" aria-label="More about unloading local model">i</button>
+            <div id="tip-llm-idle" class="info-tip-pop" popover="hint" role="tooltip">Automatically unloads the local model from VRAM after answering or once idle for the chosen delay.</div>
+          </span>
           <span class="idle-control-row">
             <select id="llm-idle-unload">
               <option value="-1">Immediately after answering</option>
@@ -472,14 +588,32 @@
             <input id="llm-idle-custom" type="number" min="1" max="86400" step="1" placeholder="Seconds"
               aria-label="Custom unload delay in seconds" hidden>
           </span>
-        </label>
-        <p id="llm-endpoint-hint" class="hint"></p>
+        </div>
       </fieldset>
 
       <fieldset id="llm-tools-section">
         <legend>Web search &amp; tools</legend>
-        <label class="inline-check">Allow web search &amp; built-in tools <input id="llm-allow-web-search" type="checkbox"></label>
-        <p id="llm-tools-hint" class="hint" hidden></p>
+        <div class="setting-row">
+          <span class="setting-label">
+            <label for="llm-allow-web-search">Allow web search &amp; built-in tools</label>
+            <button type="button" id="info-llm-tools" class="info-tip-btn" interestfor="tip-llm-tools" popovertarget="tip-llm-tools" popovertargetaction="show" aria-label="More about web search and built-in tools">i</button>
+            <div id="tip-llm-tools" class="info-tip-pop" popover="hint" role="tooltip">Allows supported providers to invoke built-in web search tools when answering.</div>
+          </span>
+          <input id="llm-allow-web-search" type="checkbox">
+        </div>
+      </fieldset>
+
+      <fieldset id="llm-system-prompt-section">
+        <legend>System prompt</legend>
+        <div class="system-prompt-head">
+          <span class="setting-label">
+            <label for="llm-system-prompt">Assistant instructions</label>
+            <button type="button" class="info-tip-btn" interestfor="tip-llm-system-prompt" popovertarget="tip-llm-system-prompt" popovertargetaction="show" aria-label="More about system prompt">i</button>
+            <div id="tip-llm-system-prompt" class="info-tip-pop" popover="hint" role="tooltip">Instructions sent at the start of every Ask request across all LLM profiles. Clear or click Reset to restore the default prompt.</div>
+          </span>
+          <button type="button" id="llm-system-prompt-reset" class="link-btn" disabled>Reset to default</button>
+        </div>
+        <textarea id="llm-system-prompt" rows="5" maxlength="16000" spellcheck="true"></textarea>
       </fieldset>
 
       <fieldset id="llm-pricing" hidden>
