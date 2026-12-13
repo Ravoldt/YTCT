@@ -6,7 +6,7 @@ export const PRICING_TTL_MS = 60 * 60 * 1000; // 1 hour on-demand refresh when s
 export const PRICING_STORAGE_KEY = 'pricingCatalog';
 
 const ALLOWED_LITELLM_PROVIDERS = new Set([
-  'openai', 'anthropic', 'gemini', 'openrouter', 'deepseek', 'groq', 'mistral', 'xai',
+  'openai', 'anthropic', 'gemini', 'meta', 'meta_ai', 'meta_llama', 'openrouter', 'deepseek', 'groq', 'mistral', 'xai',
   'together_ai', 'fireworks_ai', 'cerebras', 'sambanova', 'nebius', 'perplexity', 'moonshot', 'zai',
 ]);
 
@@ -14,6 +14,7 @@ const PROVIDER_PREFIXES = Object.freeze({
   openai: ['openai/', ''],
   anthropic: ['anthropic/', ''],
   gemini: ['gemini/', 'google/', ''],
+  meta: ['meta/', 'meta_ai/', 'meta-llama/', ''],
   openrouter: ['openrouter/', ''],
   deepseek: ['deepseek/', ''],
   groq: ['groq/', ''],

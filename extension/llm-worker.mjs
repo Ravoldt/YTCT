@@ -646,6 +646,87 @@ async function requestNativeGeminiChat(profile, key, messages, thinking, signal,
   throw providerError(result.status, result.raw, profile, endpoint, key);
 }
 
+function isMetaResponsesEndpoint(profile) {
+  if (profile?.provider !== 'meta') return false;
+  try {
+    const base = canonicalEndpoint(profile.endpoint || providerSpecFor(profile).defaultEndpoint);
+    const host = new URL(base).hostname.toLowerCase();
+    return host === 'api.meta.ai' || host.endsWith('.meta.ai');
+  } catch {
+    return false;
+  }
+}
+
+async function requestMetaResponsesChat(profile, key, messages, thinking, signal, options = {}) {
+  const base = canonicalEndpoint(profile.endpoint || providerSpecFor(profile).defaultEndpoint);
+  const endpoint = /\/responses$/i.test(base)
+    ? base
+    : base.replace(/\/chat\/completions$/i, '') + '/responses';
+  const systemParts = [];
+  const input = [];
+  for (const msg of messages || []) {
+    const content = String(msg?.content || '');
+    if (!content) continue;
+    if (msg.role === 'system') {
+      systemParts.push(content);
+      continue;
+    }
+    input.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content });
+  }
+  const body = {
+    model: profile.model,
+    input,
+    stream: true,
+  };
+  if (systemParts.length) body.instructions = systemParts.join('\n\n');
+  if (options.allowWebSearch) body.tools = [{ type: 'web_search' }];
+
+  const maxOut = Math.floor(Number(
+    options.maxOutputTokens || profile.maxOutputTokens
+    || knownModelCapabilities(profile.provider, profile.model).maxOutputTokens || 0,
+  )) || 0;
+  const ctxLimit = Math.floor(Number(options.contextWindow || effectiveContextWindow(profile))) || 0;
+  if (maxOut > 0) {
+    const headroom = ctxLimit > 0 ? Math.max(2048, ctxLimit - approxPromptTokens(messages) - 512) : maxOut;
+    body.max_output_tokens = Math.min(maxOut, headroom);
+  }
+  const effort = profile.thinkingCapabilities?.supported === false ? '' : reasoningEffort(thinking || profile.thinking);
+  if (effort && effort !== 'none') body.reasoning = { effort };
+
+  const headers = {
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+    ...providerHeaders(profile, key, 'chat'),
+  };
+  const send = async () => {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(body), signal, credentials: 'omit', redirect: 'error',
+      });
+      if (response.ok) return { response };
+      return { status: response.status, raw: await boundedResponse(response, 65536).text() };
+    } catch (error) {
+      signal.throwIfAborted();
+      throw friendlyFetchError(error, endpoint, profile, key);
+    }
+  };
+  let result = await send();
+  if (result.status === 400 && body.reasoning && /reasoning|effort/i.test(result.raw)) {
+    delete body.reasoning;
+    result = await send();
+  }
+  if (result.status === 400 && body.tools && /web_search|tool|unsupported|not supported/i.test(result.raw)) {
+    delete body.tools;
+    result = await send();
+  }
+  if (result.status === 400 && body.max_output_tokens && /max_output_tokens|exceed|range/i.test(result.raw)) {
+    delete body.max_output_tokens;
+    result = await send();
+  }
+  if (result.response) return result.response;
+  throw providerError(result.status, result.raw, profile, endpoint, key);
+}
+
 function isDeepSeekTarget(profile) {
   if (profile?.provider === 'deepseek') return true;
   try {
@@ -669,6 +750,10 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
   // route Google Search-enabled Gemini requests through Gemini's native streaming endpoint on the same origin.
   if (allowWebSearch && isNativeGeminiEndpoint(profile)) {
     return requestNativeGeminiChat(profile, key, messages, thinking, signal, { ...options, allowWebSearch });
+  }
+  // Meta's Model API exposes native `web_search` exclusively on /v1/responses.
+  if (allowWebSearch && isMetaResponsesEndpoint(profile)) {
+    return requestMetaResponsesChat(profile, key, messages, thinking, signal, { ...options, allowWebSearch });
   }
   const endpoint = chatEndpoint(profile);
   if (!endpoint) throw new Error('Enter a valid base URL in Settings → LLM.');
@@ -696,7 +781,7 @@ async function requestChat(profile, key, messages, thinking, signal, options = {
     else if (idleSec > 0) body.ttl = Math.floor(idleSec);
   }
   const effort = profile.thinkingCapabilities?.supported === false ? '' : reasoningEffort(thinking || profile.thinking);
-  if (effort) body.reasoning_effort = effort;
+  if (effort && !(profile.provider === 'meta' && effort === 'none')) body.reasoning_effort = effort;
 
   // Per-provider web search / built-in tool permission controls.
   if (profile.provider === 'perplexity') {
@@ -840,8 +925,11 @@ async function testChat(profile, key, signal) {
     model: profile.model,
     messages: [{ role: 'user', content: 'Reply with OK.' }],
     stream: false,
-    max_tokens: 16,
+    max_tokens: profile.provider === 'meta' ? 64 : 16,
   };
+  if (profile.provider === 'meta') {
+    body.reasoning_effort = 'minimal';
+  }
   if (!profile.allowWebSearch) {
     if (profile.provider === 'perplexity') body.disable_search = true;
     if (profile.provider === 'xai') body.search_parameters = { mode: 'off' };
@@ -866,6 +954,10 @@ async function testChat(profile, key, signal) {
     }
   };
   let result = await send();
+  if (result.status === 400 && body.reasoning_effort && /reasoning_effort/i.test(result.raw)) {
+    delete body.reasoning_effort;
+    result = await send();
+  }
   if (result.status === 400 && body.max_tokens && /max_tokens|max_completion_tokens/i.test(result.raw)) {
     body.max_completion_tokens = body.max_tokens;
     delete body.max_tokens;
@@ -1361,6 +1453,86 @@ function makeStreamReader(options = {}) {
       if (candidate.finishReason) {
         const rawReason = String(candidate.finishReason).trim().toUpperCase();
         finish = rawReason === 'MAX_TOKENS' ? 'length' : rawReason.toLowerCase();
+      }
+    }
+    if (typeof data.type === 'string' && data.type.startsWith('response.')) {
+      const ingestResponseItem = (item) => {
+        if (!item || typeof item !== 'object') return;
+        if (item.type === 'web_search_call') {
+          webSearchUsed = true;
+          toolNames.push('web_search');
+          collectQueriesFromArgs(item.action || item);
+          if (Array.isArray(item.action?.sources)) {
+            for (const s of item.action.sources) {
+              if (typeof s === 'string') pushSource(s);
+              else if (s && typeof s === 'object') pushSource(s.url || s.uri, s.title || s.site_name || '');
+            }
+          }
+        } else if (item.type === 'message' && Array.isArray(item.content)) {
+          for (const block of item.content) {
+            if (!Array.isArray(block?.annotations)) continue;
+            for (const ann of block.annotations) {
+              const cite = ann?.url_citation || ann;
+              if (cite?.url || cite?.uri) {
+                pushSource(cite.url || cite.uri, cite.title || cite.site_name || '');
+                webSearchUsed = true;
+                toolNames.push('web_search');
+              }
+            }
+          }
+        }
+      };
+      if (data.type === 'response.failed') {
+        const err = data.response?.error;
+        throw new Error(typeof err === 'string' ? err : (err?.message || 'The provider returned an error.'));
+      }
+      if (data.type === 'response.output_text.delta' && typeof data.delta === 'string') {
+        content += data.delta;
+        if (content.length > 1048576) throw new Error('The provider answer exceeded the display limit.');
+      } else if ((data.type === 'response.reasoning_summary_text.delta' || data.type === 'response.reasoning_text.delta')
+        && typeof data.delta === 'string') {
+        thought = true;
+        if (thinkingText.length < 524288) thinkingText += data.delta;
+      } else if (data.type.startsWith('response.web_search_call.')) {
+        webSearchUsed = true;
+        toolNames.push('web_search');
+      } else if (data.type === 'response.output_text.annotation.added' && data.annotation) {
+        const cite = data.annotation.url_citation || data.annotation;
+        if (cite?.url || cite?.uri) {
+          pushSource(cite.url || cite.uri, cite.title || cite.site_name || '');
+          webSearchUsed = true;
+          toolNames.push('web_search');
+        }
+      } else if (data.type === 'response.output_item.done' && data.item) {
+        ingestResponseItem(data.item);
+      } else if (data.type === 'response.completed' || data.type === 'response.incomplete') {
+        done = true;
+        finish = data.type === 'response.incomplete' ? 'length' : 'stop';
+        const resp = data.response;
+        if (resp && typeof resp === 'object') {
+          if (typeof resp.model === 'string' && resp.model.trim()) model = resp.model.trim();
+          if (typeof resp.service_tier === 'string' && resp.service_tier.trim()) serviceTier = resp.service_tier.trim();
+          if (Array.isArray(resp.output)) {
+            for (const item of resp.output) ingestResponseItem(item);
+          }
+          if (resp.usage && typeof resp.usage === 'object') {
+            const u = resp.usage;
+            const inTok = Math.floor(Number(u.input_tokens) || 0);
+            const outTok = Math.floor(Number(u.output_tokens) || 0);
+            const totalTok = Math.floor(Number(u.total_tokens) || 0) || (inTok + outTok);
+            const cachedTok = Math.floor(Number(u.input_tokens_details?.cached_tokens) || 0);
+            const reasonTok = Math.floor(Number(u.output_tokens_details?.reasoning_tokens) || 0);
+            const mapped = {
+              prompt_tokens: inTok,
+              completion_tokens: outTok,
+              total_tokens: totalTok,
+              ...(cachedTok > 0 ? { prompt_tokens_details: { cached_tokens: cachedTok } } : {}),
+              ...(reasonTok > 0 ? { completion_tokens_details: { reasoning_tokens: reasonTok } } : {}),
+            };
+            usage = usageFor(mapped) || usage;
+            rawUsage = mergePlainObject(rawUsage, mapped);
+          }
+        }
       }
     }
     if (data.done === true) done = true;

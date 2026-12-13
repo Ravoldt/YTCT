@@ -529,12 +529,19 @@
             <div id="tip-llm-model" class="info-tip-pop" popover="hint" role="tooltip">Local server models populate automatically once host access is granted. Load models queries the endpoint’s model list; Test also sends a short sample prompt to compatible endpoints.</div>
           </span>
           <span class="model-row">
-            <input id="llm-model" maxlength="160" autocomplete="off" spellcheck="false" list="llm-model-options"
-              placeholder="model-id">
+            <div class="model-combo">
+              <input id="llm-model" maxlength="160" autocomplete="off" spellcheck="false"
+                role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="llm-model-menu"
+                placeholder="model-id">
+              <button type="button" id="llm-model-toggle" class="icon model-combo-toggle" tabindex="-1"
+                aria-label="Show available models" aria-expanded="false" aria-controls="llm-model-menu">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+              </button>
+              <div id="llm-model-menu" class="model-combo-menu" popover="manual" role="listbox" aria-label="Available models"></div>
+            </div>
             <button type="button" id="llm-load-models" class="pill">Load models</button>
           </span>
         </div>
-        <datalist id="llm-model-options"></datalist>
         <p id="llm-model-status" class="settings-status" role="status"></p>
         <div class="llm-field">
           <span class="setting-label">
@@ -623,11 +630,19 @@
 
       <fieldset id="llm-system-prompt-section">
         <legend>System prompt</legend>
+        <div class="setting-row">
+          <span class="setting-label">
+            <label for="llm-system-prompt-override">Override for this profile</label>
+            <button type="button" class="info-tip-btn" interestfor="tip-llm-system-prompt-override" popovertarget="tip-llm-system-prompt-override" popovertargetaction="show" aria-label="More about per-profile system prompt override">i</button>
+            <div id="tip-llm-system-prompt-override" class="info-tip-pop" popover="hint" role="tooltip">Off uses the shared global system prompt across all profiles. Turn on to set instructions used only by this profile.</div>
+          </span>
+          <input id="llm-system-prompt-override" type="checkbox">
+        </div>
         <div class="system-prompt-head">
           <span class="setting-label">
-            <label for="llm-system-prompt">Assistant instructions</label>
+            <label id="llm-system-prompt-label" for="llm-system-prompt">Global instructions</label>
             <button type="button" class="info-tip-btn" interestfor="tip-llm-system-prompt" popovertarget="tip-llm-system-prompt" popovertargetaction="show" aria-label="More about system prompt">i</button>
-            <div id="tip-llm-system-prompt" class="info-tip-pop" popover="hint" role="tooltip">Instructions sent at the start of every Ask request across all LLM profiles. Clear or click Reset to restore the default prompt.</div>
+            <div id="tip-llm-system-prompt" class="info-tip-pop" popover="hint" role="tooltip">Instructions sent at the start of every Ask request. Clear or click Reset to restore the built-in default prompt.</div>
           </span>
           <button type="button" id="llm-system-prompt-reset" class="link-btn" disabled>Reset to default</button>
         </div>

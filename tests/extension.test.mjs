@@ -13,10 +13,10 @@ import {
   getExportMeta, listExportMetas, putExportChunked, readExportEntry, setIndexedDbForTests,
 } from '../extension/export-store.mjs';
 import {
-  IMMEDIATE_LOCAL_UNLOAD, MAX_SYSTEM_PROMPT_LENGTH, PROVIDERS, assistantLabel, canonicalEndpoint, chatEndpoint, contextSteps, defaultLlmConfig,
-  defaultProfile, effectiveContextWindow, formatContextLabel, isCloudManagedProvider,
-  modelApprovalKey, modelsEndpoint, normalizeIdleUnloadSeconds, normalizeLlmConfig, normalizeProfile,
-  normalizeSystemPrompt,
+  IMMEDIATE_LOCAL_UNLOAD, MAX_SYSTEM_PROMPT_LENGTH, PROVIDER_GROUPS, PROVIDERS, assistantLabel, canonicalEndpoint,
+  chatEndpoint, contextSteps, defaultLlmConfig, defaultProfile, effectiveContextWindow, effectiveSystemPrompt,
+  formatContextLabel, isCloudManagedProvider, knownModelCapabilities, modelApprovalKey, modelsEndpoint,
+  normalizeIdleUnloadSeconds, normalizeLlmConfig, normalizeProfile, normalizeSystemPrompt, rankModelChoices,
 } from '../extension/llm-config.mjs';
 import {
   estimatePromptCost, extractCacheReadTokens, isDeepSeekOffPeak, lookupModelPricing,
@@ -437,11 +437,15 @@ test('activeTimestamps scales pre/post highlight windows by playback speed for r
   assert.equal(YTCT.activeTimestamps(timeline, 62, 3, 3, 0.5).has('c1'), false);
 });
 
-test('contextSteps builds power-of-two slider stops and effectiveContextWindow separates cloud vs local', () => {
-  const steps = contextSteps(262144, 7);
-  assert.deepEqual(steps, [4096, 8192, 16384, 32768, 65536, 131072, 262144]);
-  assert.deepEqual(steps.map(formatContextLabel), ['4k', '8k', '16k', '32k', '64k', '128k', '256k']);
+test('contextSteps builds power-of-two slider stops from 16k to 1M and effectiveContextWindow separates cloud vs local', () => {
+  const defaultSteps = contextSteps(0, 7);
+  assert.deepEqual(defaultSteps, [16384, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  assert.deepEqual(defaultSteps.map(formatContextLabel), ['16k', '32k', '64k', '128k', '256k', '512k', '1M']);
+  const cappedSteps = contextSteps(262144, 7);
+  assert.deepEqual(cappedSteps, [16384, 32768, 65536, 131072, 262144]);
+  assert.deepEqual(cappedSteps.map(formatContextLabel), ['16k', '32k', '64k', '128k', '256k']);
   assert.equal(isCloudManagedProvider('openai'), true);
+  assert.equal(isCloudManagedProvider('meta'), true);
   assert.equal(isCloudManagedProvider('ollama'), false);
   assert.equal(isCloudManagedProvider('cloud'), false);
   const cloudProfile = normalizeProfile({ provider: 'gemini', model: 'gemini-2.5-flash', contextWindow: 8192 });
@@ -3774,9 +3778,10 @@ test('v4.6.8: editable LLM system prompt persists, overrides default prompt, and
   const htmlSrc = fs.readFileSync(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
   const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
   assert.match(htmlSrc, /id="llm-system-prompt"/);
+  assert.match(htmlSrc, /id="llm-system-prompt-override"/);
   assert.match(htmlSrc, /id="llm-system-prompt-reset"/);
   assert.match(panelSrc, /llm-save-system-prompt/);
-  assert.match(panelSrc, /systemPrompt:\s*llm\.systemPrompt \|\| ''/);
+  assert.match(panelSrc, /systemPrompt:\s*effectiveSystemPrompt\(llm,\s*profile\)/);
 });
 
 test('v4.6.8: DeepSeek HTTP 400 32k token cap falls back from web tools and remote retry honors reported token limit', async (t) => {
@@ -3976,4 +3981,194 @@ test('v4.6.8: settings menu removes inline helper text and wires hover info tool
 
   const manifest = JSON.parse(fs.readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, '4.6.9');
+});
+
+test('Meta API provider, local label cleanup, per-profile system prompt overrides, and fuzzy model dropdown', async (t) => {
+  // 1. Meta provider preset, capabilities, pricing snapshot, and Responses API web search routing.
+  assert.equal(PROVIDERS.meta.label, 'Meta');
+  assert.equal(PROVIDERS.meta.defaultEndpoint, 'https://api.meta.ai/v1');
+  assert.equal(PROVIDERS.meta.defaultModel, 'muse-spark-1.3');
+  assert.equal(PROVIDERS.meta.webSearchCapable, true);
+  assert.equal(PROVIDERS.meta.signupUrl, 'https://dev.meta.ai/');
+  assert.ok(PROVIDER_GROUPS[0].ids.includes('meta'));
+  assert.equal(chatEndpoint(defaultProfile('meta')), 'https://api.meta.ai/v1/chat/completions');
+  assert.equal(modelsEndpoint(defaultProfile('meta')), 'https://api.meta.ai/v1/models');
+
+  const museCaps = knownModelCapabilities('meta', 'muse-spark-1.3');
+  assert.equal(museCaps.contextLength, 1048576);
+  assert.equal(museCaps.maxOutputTokens, 131072);
+  assert.equal(museCaps.thinking.supported, true);
+  assert.ok(museCaps.thinking.levels.includes('minimal'));
+  assert.ok(museCaps.thinking.levels.includes('xhigh'));
+  assert.ok(museCaps.thinking.levels.includes('max'));
+  assert.equal(museCaps.thinking.levels.includes('off'), false);
+
+  const snapshot = JSON.parse(fs.readFileSync(new URL('../extension/pricing-snapshot.json', import.meta.url), 'utf8'));
+  const musePrice = lookupModelPricing('meta', 'muse-spark-1.3', null, snapshot);
+  assert.ok(musePrice);
+  assert.equal(musePrice.inputPerToken, 0.00000125);
+  assert.equal(musePrice.outputPerToken, 0.00000425);
+  assert.equal(musePrice.webSearchPerQuery, 0.0025);
+
+  // Meta web search routes through /v1/responses and parses Responses SSE events.
+  const metaProfile = { ...defaultProfile('meta'), model: 'muse-spark-1.3', allowWebSearch: true, thinking: 'high' };
+  const originalFetch = globalThis.fetch;
+  fakeChrome(t, [metaProfile], { [metaProfile.id]: 'LLM_fixture_key' });
+  const requests = [];
+  const responsesSse = [
+    'event: response.reasoning_summary_text.delta',
+    'data: {"type":"response.reasoning_summary_text.delta","delta":"Checking latest facts..."}',
+    '',
+    'event: response.web_search_call.searching',
+    'data: {"type":"response.web_search_call.searching","item_id":"ws_1"}',
+    '',
+    'event: response.output_text.delta',
+    'data: {"type":"response.output_text.delta","delta":"Meta Muse answer."}',
+    '',
+    'event: response.output_text.annotation.added',
+    'data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","url":"https://example.test/source","title":"Example Source"}}',
+    '',
+    'event: response.completed',
+    'data: {"type":"response.completed","response":{"model":"muse-spark-1.3","usage":{"input_tokens":120,"output_tokens":45,"total_tokens":165,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":15}},"output":[{"type":"web_search_call","action":{"query":"meta muse spark"}}]}}',
+    '',
+  ].join('\n');
+  const chatSse = 'data: {"choices":[{"delta":{"content":"Chat completions reply"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  globalThis.fetch = t.mock.fn(async (url, options) => {
+    requests.push({ url: String(url), body: JSON.parse(options.body) });
+    if (String(url).endsWith('/responses')) {
+      return new Response(responsesSse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return new Response(chatSse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const webEvents = [];
+  await performLlmChat(
+    {
+      profile: metaProfile,
+      key: 'LLM_fixture_key',
+      messages: [
+        { role: 'system', content: 'Be brief.' },
+        { role: 'user', content: 'Summarize.' },
+      ],
+      thinking: 'high',
+      allowWebSearch: true,
+    },
+    (evt) => webEvents.push(evt),
+  );
+  const webDone = webEvents.find((e) => e.type === 'done');
+  assert.ok(webDone);
+  assert.equal(requests[0].url, 'https://api.meta.ai/v1/responses');
+  assert.equal(requests[0].body.instructions, 'Be brief.');
+  assert.deepEqual(requests[0].body.tools, [{ type: 'web_search' }]);
+  assert.deepEqual(requests[0].body.reasoning, { effort: 'high' });
+  assert.equal(webDone.content, 'Meta Muse answer.');
+  assert.equal(webDone.thinking, true);
+  assert.match(webDone.thinkingText, /Checking latest facts/);
+  assert.equal(webDone.usage.prompt_tokens, 120);
+  assert.equal(webDone.usage.completion_tokens, 45);
+  assert.equal(webDone.rawUsage.prompt_tokens_details.cached_tokens, 40);
+  assert.equal(webDone.rawUsage.completion_tokens_details.reasoning_tokens, 15);
+  assert.equal(webDone.toolsInfo.webSearchUsed, true);
+  assert.equal(webDone.toolsInfo.sources[0].url, 'https://example.test/source');
+
+  // Meta without web search uses /v1/chat/completions and never sends reasoning_effort: "none".
+  const chatEvents = [];
+  await performLlmChat(
+    {
+      profile: { ...metaProfile, allowWebSearch: false },
+      key: 'LLM_fixture_key',
+      messages: [{ role: 'user', content: 'Hi' }],
+      thinking: 'off',
+      allowWebSearch: false,
+    },
+    (evt) => chatEvents.push(evt),
+  );
+  assert.equal(requests[1].url, 'https://api.meta.ai/v1/chat/completions');
+  assert.equal(requests[1].body.reasoning_effort, undefined);
+  assert.equal(chatEvents.find((e) => e.type === 'done')?.content, 'Chat completions reply');
+
+  // 2. Local providers no longer end with "(local)".
+  assert.equal(PROVIDERS.ollama.label, 'Ollama');
+  assert.equal(PROVIDERS.openwebui.label, 'Open WebUI');
+  assert.equal(PROVIDERS.llamacpp.label, 'llama.cpp server');
+  assert.equal(PROVIDERS.lmstudio.label, 'LM Studio');
+  for (const spec of Object.values(PROVIDERS)) {
+    assert.doesNotMatch(spec.label, /\(local\)\s*$/i, `${spec.id} label must not end with (local)`);
+  }
+
+  // 3. Global system prompt with optional per-profile overrides.
+  const profA = defaultProfile('openai');
+  const profB = defaultProfile('meta');
+  fakeChrome(t, [profA, profB], {});
+  await saveLlmSystemPrompt('Global rule: cite timestamps.');
+  let cfg = await getLlmConfig();
+  assert.equal(effectiveSystemPrompt(cfg, cfg.profiles[0]), 'Global rule: cite timestamps.');
+  assert.equal(effectiveSystemPrompt(cfg, cfg.profiles[1]), 'Global rule: cite timestamps.');
+
+  // Override profB without touching global prompt.
+  await saveLlmProfile({
+    profile: { ...profB, systemPromptOverride: true, systemPrompt: 'Meta profile custom prompt.' },
+  });
+  cfg = await getLlmConfig();
+  const savedA = cfg.profiles.find((p) => p.id === profA.id);
+  const savedB = cfg.profiles.find((p) => p.id === profB.id);
+  assert.equal(cfg.systemPrompt, 'Global rule: cite timestamps.');
+  assert.equal(savedB.systemPromptOverride, true);
+  assert.equal(savedB.systemPrompt, 'Meta profile custom prompt.');
+  assert.equal(effectiveSystemPrompt(cfg, savedA), 'Global rule: cite timestamps.');
+  assert.equal(effectiveSystemPrompt(cfg, savedB), 'Meta profile custom prompt.');
+
+  // Per-profile override reset to empty uses built-in default (not global).
+  await saveLlmProfile({
+    profile: { ...profB, systemPromptOverride: true, systemPrompt: '' },
+  });
+  cfg = await getLlmConfig();
+  assert.equal(effectiveSystemPrompt(cfg, cfg.profiles.find((p) => p.id === profB.id)), '');
+  assert.equal(effectiveSystemPrompt(cfg, cfg.profiles.find((p) => p.id === profA.id)), 'Global rule: cite timestamps.');
+
+  // Turning override back off inherits global again.
+  await saveLlmProfile({
+    profile: { ...profB, systemPromptOverride: false, systemPrompt: 'stale' },
+  });
+  cfg = await getLlmConfig();
+  assert.equal(cfg.profiles.find((p) => p.id === profB.id).systemPrompt, '');
+  assert.equal(effectiveSystemPrompt(cfg, cfg.profiles.find((p) => p.id === profB.id)), 'Global rule: cite timestamps.');
+
+  // 4. Fuzzy model ranking always keeps ALL available models visible and re-ranks by fuzzy relevance.
+  const catalog = [
+    'anthropic/claude-opus-4.5',
+    'anthropic/claude-sonnet-4.5',
+    'deepseek/deepseek-v4-flash',
+    'google/gemini-3-flash-preview',
+    'meta/muse-spark-1.3',
+    'openai/gpt-4o-mini',
+    'openai/gpt-5.4-mini',
+  ];
+  const emptyRank = rankModelChoices(catalog, '');
+  assert.deepEqual(emptyRank.map((r) => r.id), catalog);
+
+  const typoRank = rankModelChoices(catalog, 'claud snnet');
+  assert.equal(typoRank.length, catalog.length, 'must never hide non-matching models');
+  assert.equal(typoRank[0].id, 'anthropic/claude-sonnet-4.5');
+  assert.equal(typoRank[0].matched, true);
+
+  const compactRank = rankModelChoices(catalog, 'gpt4o');
+  assert.equal(compactRank.length, catalog.length);
+  assert.equal(compactRank[0].id, 'openai/gpt-4o-mini');
+
+  const subseqRank = rankModelChoices(catalog, 'ms13');
+  assert.equal(subseqRank.length, catalog.length);
+  assert.equal(subseqRank[0].id, 'meta/muse-spark-1.3');
+
+  const unknownRank = rankModelChoices(catalog, 'zzzz-manual-entry-999');
+  assert.equal(unknownRank.length, catalog.length, 'manual text that matches nothing must still keep all models listed');
+
+  const html = fs.readFileSync(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
+  const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /id="llm-model-options"/, 'native datalist must be replaced by custom fuzzy listbox');
+  assert.match(html, /id="llm-model"[^>]*role="combobox"[^>]*aria-controls="llm-model-menu"/);
+  assert.match(html, /id="llm-model-menu"[^>]*popover="manual"[^>]*role="listbox"/);
+  assert.match(panelSrc, /rankModelChoices\(/);
+  assert.match(panelSrc, /function openModelMenu\(/);
 });

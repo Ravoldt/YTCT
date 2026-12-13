@@ -59,6 +59,15 @@ export const PROVIDERS = Object.freeze({
     docsUrl: 'https://ai.google.dev/gemini-api/docs/openai',
     help: 'Uses Gemini’s API (native grounding when web search is enabled).',
   }),
+  meta: preset('meta', 'Meta', {
+    defaultEndpoint: 'https://api.meta.ai/v1',
+    defaultModel: 'muse-spark-1.3',
+    models: ['muse-spark-1.3', 'muse-wonder-1.0', 'muse-ember-1.1'],
+    webSearchCapable: true,
+    signupUrl: 'https://dev.meta.ai/',
+    docsUrl: 'https://dev.meta.ai/',
+    help: 'Uses Meta’s Model API (OpenAI-compatible /v1/chat/completions, or /v1/responses when web search is enabled).',
+  }),
   openrouter: preset('openrouter', 'OpenRouter', {
     defaultEndpoint: 'https://openrouter.ai/api/v1',
     defaultModel: 'openai/gpt-4o-mini',
@@ -168,7 +177,7 @@ export const PROVIDERS = Object.freeze({
     signupUrl: 'https://z.ai/manage-apikey/apikey-list',
     docsUrl: 'https://docs.z.ai/guides/overview/pricing',
   }),
-  ollama: preset('ollama', 'Ollama (local)', {
+  ollama: preset('ollama', 'Ollama', {
     defaultEndpoint: 'http://127.0.0.1:11434',
     defaultModel: '',
     chatPath: '/api/chat',
@@ -178,7 +187,7 @@ export const PROVIDERS = Object.freeze({
     native: true,
     help: 'Uses Ollama’s native chat API through the extension’s loopback. No key is needed; host access is granted separately.',
   }),
-  openwebui: preset('openwebui', 'Open WebUI (local)', {
+  openwebui: preset('openwebui', 'Open WebUI', {
     defaultEndpoint: 'http://localhost:3000',
     defaultModel: '',
     chatPath: '/api/chat/completions',
@@ -187,7 +196,7 @@ export const PROVIDERS = Object.freeze({
     local: true,
     help: 'Uses Open WebUI’s /api/chat/completions endpoint. An API key from Open WebUI is usually required.',
   }),
-  llamacpp: preset('llamacpp', 'llama.cpp server (local)', {
+  llamacpp: preset('llamacpp', 'llama.cpp server', {
     defaultEndpoint: 'http://localhost:8080/v1',
     defaultModel: '',
     chatPath: '/chat/completions',
@@ -196,7 +205,7 @@ export const PROVIDERS = Object.freeze({
     local: true,
     help: 'Uses llama.cpp’s OpenAI-compatible endpoint. A key is optional unless the server was started with --api-key.',
   }),
-  lmstudio: preset('lmstudio', 'LM Studio (local)', {
+  lmstudio: preset('lmstudio', 'LM Studio', {
     defaultEndpoint: 'http://localhost:1234/v1',
     defaultModel: '',
     chatPath: '/chat/completions',
@@ -219,14 +228,14 @@ export const PROVIDERS = Object.freeze({
 export const PROVIDER_GROUPS = Object.freeze([
   {
     label: 'Cloud APIs',
-    ids: ['openai', 'anthropic', 'gemini', 'openrouter', 'deepseek', 'groq', 'mistral', 'xai',
+    ids: ['openai', 'anthropic', 'gemini', 'meta', 'openrouter', 'deepseek', 'groq', 'mistral', 'xai',
       'together', 'fireworks', 'cerebras', 'sambanova', 'nebius', 'perplexity', 'moonshot', 'zai'],
   },
   { label: 'Local servers', ids: ['ollama', 'openwebui', 'llamacpp', 'lmstudio'] },
   { label: 'Custom', ids: ['cloud'] },
 ]);
 
-export const THINKING_LEVELS = Object.freeze(['default', 'off', 'on', 'low', 'medium', 'high']);
+export const THINKING_LEVELS = Object.freeze(['default', 'off', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const MAX_CONTEXT_LIMIT = 2097152;
 export const MIN_CONTEXT_LIMIT = 1024;
 export const DEFAULT_LOCAL_CONTEXT = 32768;
@@ -362,6 +371,14 @@ export function knownModelCapabilities(provider, modelId) {
     contextLength = /codestral/.test(leaf) ? 256000 : 128000;
     maxOutputTokens = 32768;
     thinking = { supported: false, levels: ['default'] };
+  } else if (/^muse-(?:wonder|spark|ember)/.test(leaf)) {
+    contextLength = 1048576;
+    maxOutputTokens = 131072;
+    thinking = { supported: true, levels: ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] };
+  } else if (/^llama-4|^llama4|^meta-llama-4/.test(leaf)) {
+    contextLength = 1048576;
+    maxOutputTokens = 32768;
+    thinking = { supported: false, levels: ['default'] };
   } else if (/^llama-3\.[123]|^llama3\.[123]|^meta-llama-3\.[123]|^llama-v3p3/.test(leaf)) {
     contextLength = 131072;
     maxOutputTokens = 32768;
@@ -415,8 +432,8 @@ export function resolveModelCapabilities(provider, modelId, apiMeta = null) {
 }
 
 export function contextSteps(maxContext, maxStops = 7) {
-  const top = Math.max(MIN_CONTEXT_LIMIT, Math.min(MAX_CONTEXT_LIMIT, Math.floor(Number(maxContext) || 262144)));
-  const floor = top > 4096 ? 4000 : MIN_CONTEXT_LIMIT;
+  const top = Math.max(MIN_CONTEXT_LIMIT, Math.min(MAX_CONTEXT_LIMIT, Math.floor(Number(maxContext) || 1048576)));
+  const floor = top >= 16384 ? 16000 : MIN_CONTEXT_LIMIT;
   const steps = [];
   let value = top;
   while (steps.length < maxStops && value >= MIN_CONTEXT_LIMIT) {
@@ -470,6 +487,8 @@ export function defaultProfile(provider = 'cloud') {
     thinkingCapabilities: caps.thinking,
     idleUnloadSeconds: spec.local ? DEFAULT_LOCAL_IDLE_SECONDS : 0,
     allowWebSearch: false,
+    systemPromptOverride: false,
+    systemPrompt: '',
     pricingMode: 'auto',
     pricing: { input: 0, output: 0, cacheRead: 0, webSearch: 0 },
     hasKey: false,
@@ -508,6 +527,8 @@ export function normalizeProfile(raw, index = 0) {
     : raw?.pricingMode === 'auto' ? 'auto'
       : (pricing.input > 0 || pricing.output > 0 || pricing.cacheRead > 0 || pricing.webSearch > 0) ? 'custom' : 'auto';
   const idleUnloadSeconds = normalizeIdleUnloadSeconds(raw?.idleUnloadSeconds, spec.local);
+  const systemPromptOverride = raw?.systemPromptOverride === true;
+  const systemPrompt = systemPromptOverride ? normalizeSystemPrompt(raw?.systemPrompt) : '';
   const rawLabel = text(raw?.label, 60);
   const label = (!rawLabel || (model && rawLabel === spec.label)) ? (model || spec.label) : rawLabel;
   return {
@@ -524,6 +545,8 @@ export function normalizeProfile(raw, index = 0) {
     thinkingCapabilities,
     idleUnloadSeconds,
     allowWebSearch: raw?.allowWebSearch === true,
+    systemPromptOverride,
+    systemPrompt,
     pricingMode,
     pricing,
     hasKey: !!raw?.hasKey,
@@ -546,6 +569,14 @@ export function normalizeLlmConfig(raw) {
 
 export function activeProfile(config) {
   return config?.profiles?.find((profile) => profile.id === config.activeProfileId) || config?.profiles?.[0] || null;
+}
+
+export function effectiveSystemPrompt(config, profile = null) {
+  const target = profile || activeProfile(config);
+  if (target?.systemPromptOverride === true) {
+    return normalizeSystemPrompt(target.systemPrompt);
+  }
+  return normalizeSystemPrompt(config?.systemPrompt);
 }
 
 export function assistantLabel(config) {
@@ -674,8 +705,165 @@ export function maskKey(hint) {
 }
 
 export function reasoningEffort(level) {
-  if (level === 'low' || level === 'medium' || level === 'high') return level;
+  if (['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)) return level;
   if (level === 'on') return 'medium';
   if (level === 'off') return 'none';
   return '';
+}
+
+function modelEditDistance(a, b, limit = 2) {
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+  const al = a.length;
+  const bl = b.length;
+  const prev2 = new Int32Array(bl + 1);
+  const prev1 = new Int32Array(bl + 1);
+  const curr = new Int32Array(bl + 1);
+  for (let j = 0; j <= bl; j++) prev1[j] = j;
+  for (let i = 1; i <= al; i++) {
+    curr[0] = i;
+    let rowMin = i;
+    const ac = a.charCodeAt(i - 1);
+    for (let j = 1; j <= bl; j++) {
+      const bc = b.charCodeAt(j - 1);
+      const cost = ac === bc ? 0 : 1;
+      let val = Math.min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost);
+      if (i > 1 && j > 1 && ac === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === bc) {
+        val = Math.min(val, prev2[j - 2] + 1);
+      }
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > limit) return limit + 1;
+    prev2.set(prev1);
+    prev1.set(curr);
+  }
+  return prev1[bl];
+}
+
+function modelSubsequenceScore(hay, needle) {
+  if (needle.length < 2 || needle.length > hay.length) return 0;
+  let qi = 0;
+  let prevHit = -2;
+  let consecutive = 0;
+  let boundaries = 0;
+  let firstHit = -1;
+  for (let hi = 0; hi < hay.length && qi < needle.length; hi++) {
+    if (hay[hi] === needle[qi]) {
+      if (firstHit < 0) firstHit = hi;
+      if (hi === prevHit + 1) consecutive++;
+      if (hi === 0 || /[-_./:\s]/.test(hay[hi - 1])) boundaries++;
+      prevHit = hi;
+      qi++;
+    }
+  }
+  if (qi < needle.length) return 0;
+  const span = Math.max(needle.length, prevHit - firstHit + 1);
+  const density = needle.length / span;
+  const boundaryRatio = boundaries / needle.length;
+  const consecRatio = needle.length > 1 ? consecutive / (needle.length - 1) : 0;
+  return Math.min(0.72, 0.28 + density * 0.2 + boundaryRatio * 0.14 + consecRatio * 0.12);
+}
+
+export function scoreModelMatch(modelId, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return 0;
+  const hay = String(modelId || '').toLowerCase();
+  if (!hay) return 0;
+  const leaf = hay.includes('/') ? hay.slice(hay.lastIndexOf('/') + 1) : hay;
+  if (hay === q) return 1.0;
+  if (leaf === q) return 0.99;
+  if (leaf.startsWith(q)) return 0.96;
+  if (hay.startsWith(q)) return 0.95;
+  const subIdx = leaf.indexOf(q);
+  if (subIdx >= 0) return 0.92 - Math.min(0.03, subIdx * 0.001);
+  const haySubIdx = hay.indexOf(q);
+  if (haySubIdx >= 0) return 0.89 - Math.min(0.03, haySubIdx * 0.001);
+
+  const compact = (s) => s.replace(/[-_./:\s]+/g, '');
+  const cq = compact(q);
+  const cLeaf = compact(leaf);
+  const cHay = compact(hay);
+  if (cq) {
+    if (cLeaf === cq) return 0.94;
+    if (cLeaf.startsWith(cq)) return 0.9;
+    if (cLeaf.includes(cq)) return 0.86;
+    if (cHay.includes(cq)) return 0.84;
+  }
+
+  let best = 0;
+  const qTokens = q.split(/[-_./:\s]+/).filter(Boolean);
+  const tTokens = hay.split(/[-_./:\s]+/).filter(Boolean);
+  if (qTokens.length && tTokens.length) {
+    let sum = 0;
+    let matchedTokens = 0;
+    for (const qt of qTokens) {
+      let tokBest = 0;
+      const maxDist = qt.length <= 2 ? 0 : qt.length <= 5 ? 1 : 2;
+      for (const tt of tTokens) {
+        if (tt === qt) { tokBest = 1.0; break; }
+        if (tt.startsWith(qt)) {
+          if (0.88 > tokBest) tokBest = 0.88;
+          continue;
+        }
+        if (qt.length >= 2 && tt.includes(qt)) {
+          if (0.8 > tokBest) tokBest = 0.8;
+          continue;
+        }
+        if (maxDist > 0) {
+          const dist = modelEditDistance(qt, tt, maxDist);
+          if (dist <= maxDist) {
+            const s = 0.76 - dist * 0.14;
+            if (s > tokBest) tokBest = s;
+          }
+        }
+      }
+      if (tokBest > 0) {
+        matchedTokens++;
+        sum += tokBest;
+      }
+    }
+    if (matchedTokens > 0) {
+      const coverage = matchedTokens / qTokens.length;
+      const avg = sum / qTokens.length;
+      const tokenScore = coverage === 1 ? Math.min(0.85, avg * 0.85) : Math.min(0.68, avg * 0.78);
+      if (tokenScore > best) best = tokenScore;
+    }
+  }
+
+  if (cq.length >= 2) {
+    const seqLeaf = modelSubsequenceScore(leaf, cq);
+    const seqHay = modelSubsequenceScore(hay, cq) * 0.94;
+    const seqScore = Math.max(seqLeaf, seqHay);
+    if (seqScore > best) best = seqScore;
+    if (cLeaf.length >= 3 && Math.abs(cq.length - cLeaf.length) <= 2) {
+      const dist = modelEditDistance(cq, cLeaf, 2);
+      if (dist <= 2) {
+        const s = 0.74 - dist * 0.12;
+        if (s > best) best = s;
+      }
+    }
+  }
+  return best;
+}
+
+export function rankModelChoices(models, query = '') {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of models || []) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+  }
+  const q = String(query || '').trim();
+  if (!q) {
+    return unique.map((id) => ({ id, score: 0, matched: false }));
+  }
+  return unique
+    .map((id, index) => {
+      const score = scoreModelMatch(id, q);
+      return { id, score, matched: score > 0, index };
+    })
+    .sort((a, b) => (b.score - a.score) || (a.index - b.index))
+    .map(({ id, score, matched }) => ({ id, score, matched }));
 }

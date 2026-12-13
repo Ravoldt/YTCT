@@ -12,9 +12,9 @@ import {
 import {
   DEFAULT_LOCAL_IDLE_SECONDS, IMMEDIATE_LOCAL_UNLOAD, MAX_LOCAL_IDLE_SECONDS, PROVIDER_GROUPS, PROVIDERS,
   activeProfile, assistantLabel, defaultLlmConfig, defaultProfile, canonicalEndpoint, contextSteps,
-  effectiveContextWindow, endpointUrl, formatContextLabel, isCloudManagedProvider, isLoopback, maskKey,
-  modelApprovalKey, normalizeIdleUnloadSeconds, normalizeSystemPrompt, originPattern, profileDestination,
-  providerOrigin, providerSpec, resolveModelCapabilities,
+  effectiveContextWindow, effectiveSystemPrompt, endpointUrl, formatContextLabel, isCloudManagedProvider,
+  isLoopback, maskKey, modelApprovalKey, normalizeIdleUnloadSeconds, normalizeSystemPrompt, originPattern,
+  profileDestination, providerOrigin, providerSpec, rankModelChoices, resolveModelCapabilities,
 } from './llm-config.mjs';
 import {
   PRICING_TTL_MS, formatMoney, formatRatePerMillion, formatRatePerThousand, formatRefreshAge,
@@ -99,7 +99,13 @@ let llmGrantOrigin = '';
 let llmRevealTimer;
 const llmModelsByProvider = new Map();
 const llmModelMetaByProvider = new Map();
-let llmCurrentSteps = contextSteps(262144, 7);
+let llmCurrentSteps = contextSteps(1048576, 7);
+let llmGlobalPromptDraft = '';
+let llmProfilePromptDraft = '';
+let llmProfilePromptTouched = false;
+let llmModelMenuOpen = false;
+let llmModelActiveIdx = -1;
+let llmModelRanked = [];
 let llmCurrentCaps = resolveModelCapabilities('cloud', '');
 let llmCapSeq = 0;
 let llmLocalFetchSeq = 0;
@@ -3105,7 +3111,8 @@ async function ask(question) {
   const signal = task.controller.signal;
   const isCurrent = () => job === task && state === current && !signal.aborted;
   const status = (text) => { if (isCurrent()) byId('ai-status').textContent = text; };
-  const options = { ...settings, systemPrompt: llm.systemPrompt || '' };
+  const profile = activeLlm();
+  const options = { ...settings, systemPrompt: effectiveSystemPrompt(llm, profile) };
   let timer;
   let answerNode;
   let asked;
@@ -3115,7 +3122,6 @@ async function ask(question) {
   questionDraft = '';
   resizeAskInput();
   updateComposer();
-  const profile = activeLlm();
   try {
     await releasePending;
     signal.throwIfAborted();
@@ -3711,7 +3717,10 @@ function setSettingsTab(name) {
   settingsTab = name === 'llm' ? 'llm' : name === 'search' ? 'search' : 'general';
   const llmActive = settingsTab === 'llm';
   const searchActive = settingsTab === 'search';
-  if (!llmActive) clearLlmKeyReveal();
+  if (!llmActive) {
+    clearLlmKeyReveal();
+    closeModelMenu();
+  }
   for (const [tab, panel, active] of [
     [byId('settings-tab-general'), byId('settings-general'), settingsTab === 'general'],
     [byId('settings-tab-search'), byId('settings-search'), searchActive],
@@ -3784,6 +3793,12 @@ function syncSystemPromptResetBtn() {
   btn.disabled = normalizedSystemPromptInput(input.value) === '';
 }
 
+function syncSystemPromptScopeLabel() {
+  const override = !!byId('llm-system-prompt-override')?.checked;
+  const label = byId('llm-system-prompt-label');
+  if (label) label.textContent = override ? 'Profile instructions' : 'Global instructions';
+}
+
 function formDirtyKey(values) {
   return JSON.stringify({
     label: values.label,
@@ -3794,7 +3809,9 @@ function formDirtyKey(values) {
     contextWindow: values.contextWindow,
     idleUnloadSeconds: values.idleUnloadSeconds,
     allowWebSearch: values.allowWebSearch,
-    systemPrompt: values.systemPrompt,
+    systemPromptOverride: values.systemPromptOverride,
+    profileSystemPrompt: values.profileSystemPrompt,
+    globalSystemPrompt: values.globalSystemPrompt,
     pricingMode: values.pricingMode,
     pricing: values.pricing,
   });
@@ -3807,7 +3824,8 @@ function setLlmDirty(dirty) {
 
 function syncLlmDirty() {
   const values = readLlmForm();
-  const promptChanged = values.systemPrompt !== (llm.systemPrompt || '');
+  const promptChanged = values.globalSystemPrompt !== (llm.systemPrompt || '')
+    || values.systemPromptOverride;
   if (!llmEditingId) {
     setLlmDirty(!!(values.model || values.endpoint || values.label || values.key.trim() || promptChanged));
     return;
@@ -3857,24 +3875,161 @@ function populateProviderSelect() {
   if (PROVIDERS[current]) select.value = current;
 }
 
+function availableModelsFor(provider = byId('llm-provider').value) {
+  const loaded = llmModelsByProvider.get(provider) || [];
+  if (loaded.length) return loaded;
+  return [...(providerSpec(provider).models || [])];
+}
+
+function positionModelMenuFallback() {
+  const menu = byId('llm-model-menu');
+  const anchor = byId('llm-model')?.closest('.model-combo');
+  if (!menu || !anchor) return;
+  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area', 'block-end')) {
+    return;
+  }
+  const rect = anchor.getBoundingClientRect();
+  const margin = 12;
+  const gap = 4;
+  menu.style.position = 'fixed';
+  menu.style.margin = '0';
+  menu.style.inset = 'auto';
+  const width = Math.min(360, Math.max(rect.width, Math.min(window.innerWidth - margin * 2, rect.width + 80)));
+  menu.style.width = Math.round(width) + 'px';
+  const spaceBelow = window.innerHeight - rect.bottom - margin - gap;
+  const spaceAbove = rect.top - margin - gap;
+  const height = Math.min(240, menu.scrollHeight || 200);
+  const placeBelow = spaceBelow >= Math.min(height, 140) || spaceBelow >= spaceAbove;
+  const top = placeBelow
+    ? rect.bottom + gap
+    : Math.max(margin, rect.top - Math.min(height, spaceAbove) - gap);
+  const left = Math.max(margin, Math.min(window.innerWidth - width - margin, rect.left));
+  menu.style.top = Math.round(top) + 'px';
+  menu.style.left = Math.round(left) + 'px';
+}
+
+function syncModelActiveOption() {
+  const menu = byId('llm-model-menu');
+  const input = byId('llm-model');
+  if (!menu || !input) return;
+  const options = menu.querySelectorAll('.model-combo-opt');
+  options.forEach((opt, idx) => {
+    opt.classList.toggle('is-active', idx === llmModelActiveIdx);
+  });
+  if (llmModelActiveIdx >= 0 && options[llmModelActiveIdx]) {
+    const active = options[llmModelActiveIdx];
+    input.setAttribute('aria-activedescendant', active.id);
+    active.scrollIntoView?.({ block: 'nearest' });
+  } else {
+    input.removeAttribute('aria-activedescendant');
+  }
+}
+
+function renderModelMenu(provider = byId('llm-provider').value) {
+  const menu = byId('llm-model-menu');
+  const input = byId('llm-model');
+  const toggle = byId('llm-model-toggle');
+  if (!menu || !input) return [];
+  const models = availableModelsFor(provider);
+  if (toggle) toggle.disabled = models.length === 0;
+  const current = input.value.trim();
+  const ranked = rankModelChoices(models, current);
+  llmModelRanked = ranked;
+  if (!ranked.length) {
+    menu.replaceChildren();
+    closeModelMenu();
+    return ranked;
+  }
+  const matchedCount = current ? ranked.filter((item) => item.matched).length : 0;
+  const showDivider = current && matchedCount > 0 && matchedCount < ranked.length;
+  const frag = document.createDocumentFragment();
+  ranked.forEach((item, idx) => {
+    if (showDivider && idx === matchedCount) {
+      const divider = document.createElement('div');
+      divider.className = 'model-combo-divider';
+      divider.setAttribute('role', 'presentation');
+      divider.textContent = 'Other models';
+      frag.append(divider);
+    }
+    const opt = document.createElement('div');
+    opt.id = 'llm-model-opt-' + idx;
+    opt.className = 'model-combo-opt';
+    opt.setAttribute('role', 'option');
+    opt.dataset.modelId = item.id;
+    opt.setAttribute('aria-selected', String(item.id === current));
+    opt.textContent = item.id;
+    frag.append(opt);
+  });
+  menu.replaceChildren(frag);
+  if (llmModelActiveIdx >= ranked.length) llmModelActiveIdx = ranked.length - 1;
+  syncModelActiveOption();
+  if (llmModelMenuOpen) positionModelMenuFallback();
+  return ranked;
+}
+
+function openModelMenu(provider = byId('llm-provider').value) {
+  const menu = byId('llm-model-menu');
+  const input = byId('llm-model');
+  const toggle = byId('llm-model-toggle');
+  if (!menu || !input) return;
+  const ranked = renderModelMenu(provider);
+  if (!ranked.length) return;
+  if (!llmModelMenuOpen) {
+    llmModelMenuOpen = true;
+    try {
+      if (!menu.matches(':popover-open')) menu.showPopover();
+    } catch {}
+    input.setAttribute('aria-expanded', 'true');
+    toggle?.setAttribute('aria-expanded', 'true');
+  }
+  positionModelMenuFallback();
+  menu.scrollTop = 0;
+}
+
+function closeModelMenu() {
+  const menu = byId('llm-model-menu');
+  const input = byId('llm-model');
+  const toggle = byId('llm-model-toggle');
+  llmModelMenuOpen = false;
+  llmModelActiveIdx = -1;
+  input?.setAttribute('aria-expanded', 'false');
+  input?.removeAttribute('aria-activedescendant');
+  toggle?.setAttribute('aria-expanded', 'false');
+  if (menu) {
+    try {
+      if (menu.matches(':popover-open')) menu.hidePopover();
+    } catch {}
+  }
+}
+
+function selectModelChoice(id) {
+  const input = byId('llm-model');
+  if (!input || !id) return;
+  input.value = id;
+  closeModelMenu();
+  syncDefaultProfileLabel(id);
+  renderSpendUi();
+  clearTimeout(llmModelDebounce);
+  refreshModelCapabilities({ queryApi: true });
+  refreshPricingForForm({ force: true });
+  syncLlmDirty();
+  input.focus();
+}
+
 function updateModelDatalist(provider = byId('llm-provider').value) {
-  const spec = providerSpec(provider);
-  const ids = [...new Set([...(spec.models || []), ...(llmModelsByProvider.get(provider) || [])])];
-  const list = byId('llm-model-options');
-  list.replaceChildren(...ids.map((id) => {
-    const option = document.createElement('option');
-    option.value = id;
-    return option;
-  }));
+  renderModelMenu(provider);
 }
 
 const THINKING_LABELS = {
   default: 'Default (model setting)',
   off: 'Off',
   on: 'On',
+  minimal: 'Minimal',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
 };
 
 function storeModelMeta(provider, modelMeta) {
@@ -3945,7 +4100,7 @@ function renderContextControls(provider, caps, preferredValue = null) {
   }
   autoBox.hidden = true;
   manualBox.hidden = false;
-  const sliderTop = maxCtx || 262144;
+  const sliderTop = maxCtx || 1048576;
   llmCurrentSteps = contextSteps(sliderTop, 7);
   const maxBound = maxCtx || 2097152;
   const raw = preferredValue ?? Number(input.value) ?? 32768;
@@ -4136,6 +4291,8 @@ function renderToolsUi(provider = byId('llm-provider').value || 'cloud') {
     setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Off sends disable_search: true.');
   } else if (provider === 'deepseek') {
     setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Declares DeepSeek web search & URL reader tools when enabled.');
+  } else if (provider === 'meta') {
+    setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Routes requests through Meta’s Responses API with built-in web search when enabled.');
   } else {
     setDynamicInfoTip('info-llm-tools', 'tip-llm-tools', 'Allows supported providers to invoke built-in web search tools when answering.');
   }
@@ -4338,9 +4495,17 @@ function fillLlmForm(profile, isNew = false) {
     }
   }
   byId('llm-allow-web-search').checked = !!draft.allowWebSearch;
+  llmGlobalPromptDraft = llm.systemPrompt || '';
+  const hasOverride = !isNew && draft.systemPromptOverride === true;
+  llmProfilePromptDraft = hasOverride ? (draft.systemPrompt || '') : llmGlobalPromptDraft;
+  llmProfilePromptTouched = hasOverride;
+  const overrideEl = byId('llm-system-prompt-override');
+  if (overrideEl) overrideEl.checked = hasOverride;
+  syncSystemPromptScopeLabel();
   const promptEl = byId('llm-system-prompt');
-  if (promptEl) promptEl.value = llm.systemPrompt || YTCT.AI_SYSTEM_PROMPT;
+  if (promptEl) promptEl.value = (hasOverride ? llmProfilePromptDraft : llmGlobalPromptDraft) || YTCT.AI_SYSTEM_PROMPT;
   syncSystemPromptResetBtn();
+  closeModelMenu();
   byId('llm-pricing-mode').value = draft.pricingMode === 'custom' ? 'custom' : 'auto';
   byId('llm-input-price').value = draft.pricing?.input ?? 0;
   byId('llm-output-price').value = draft.pricing?.output ?? 0;
@@ -4446,6 +4611,7 @@ async function activateLlmProfileById(id) {
 
 function applyProviderChange() {
   clearLlmKeyReveal();
+  closeModelMenu();
   const provider = byId('llm-provider').value || 'cloud';
   const spec = providerSpec(provider);
   const saved = llmEditingId ? llm.profiles.find((row) => row.id === llmEditingId) : null;
@@ -4548,6 +4714,7 @@ async function loadModels() {
     }
     setLlmStatus('Model list loaded from ' + providerSpec(values.provider).label + '.');
     await refreshModelCapabilities({ queryApi: true });
+    if (models.length && dialog.open && settingsTab === 'llm') openModelMenu(result.provider || values.provider);
   } catch (error) {
     setModelStatus(error.message, true);
     setLlmStatus(error.message, true);
@@ -4660,7 +4827,15 @@ function readLlmForm() {
       return normalizeIdleUnloadSeconds(selVal, true);
     })(),
     allowWebSearch: byId('llm-allow-web-search').checked === true,
-    systemPrompt: normalizedSystemPromptInput(byId('llm-system-prompt')?.value || ''),
+    ...(() => {
+      const override = !!byId('llm-system-prompt-override')?.checked;
+      const currentPrompt = normalizedSystemPromptInput(byId('llm-system-prompt')?.value || '');
+      return {
+        systemPromptOverride: override,
+        profileSystemPrompt: override ? currentPrompt : '',
+        globalSystemPrompt: override ? llmGlobalPromptDraft : currentPrompt,
+      };
+    })(),
     pricingMode: byId('llm-pricing-mode').value === 'custom' ? 'custom' : 'auto',
     pricing: {
       input: Math.max(0, Number(byId('llm-input-price').value) || 0),
@@ -4676,15 +4851,16 @@ async function saveLlm() {
   const values = readLlmForm();
   const spec = providerSpec(values.provider);
   const promptOnly = !llmEditingId && !values.model && !values.endpoint && !values.key.trim()
-    && values.systemPrompt !== (llm.systemPrompt || '');
+    && !values.systemPromptOverride && values.globalSystemPrompt !== (llm.systemPrompt || '');
   if (promptOnly) {
     try {
       setLlmStatus('Saving…');
-      const result = await worker('llm-save-system-prompt', { systemPrompt: values.systemPrompt });
+      const result = await worker('llm-save-system-prompt', { systemPrompt: values.globalSystemPrompt });
       setLlmConfig(result.config);
+      llmGlobalPromptDraft = llm.systemPrompt || '';
       syncSystemPromptResetBtn();
       setLlmDirty(false);
-      setLlmStatus('Saved system prompt.');
+      setLlmStatus('Saved global system prompt.');
     } catch (error) {
       setLlmStatus(error.message, true);
     }
@@ -4732,13 +4908,17 @@ async function saveLlm() {
         thinkingCapabilities: values.thinkingCapabilities,
         idleUnloadSeconds: values.idleUnloadSeconds,
         allowWebSearch: values.allowWebSearch,
+        systemPromptOverride: values.systemPromptOverride,
+        systemPrompt: values.profileSystemPrompt,
         pricingMode: values.pricingMode,
         pricing: values.pricing,
       },
       key: values.key.trim() || undefined,
       clearKey: llmKeyClear || (llmProviderChanged && !values.key.trim()),
       assistantName: '',
-      systemPrompt: values.systemPrompt,
+      ...(!values.systemPromptOverride || values.globalSystemPrompt !== (llm.systemPrompt || '')
+        ? { systemPrompt: values.globalSystemPrompt }
+        : {}),
     });
     setLlmConfig(result.config);
     llmEditingId = result.profileId;
@@ -4849,6 +5029,7 @@ function closeSettings() {
   for (const pop of dialog.querySelectorAll('.info-tip-pop')) {
     try { if (pop.matches(':popover-open')) pop.hidePopover(); } catch {}
   }
+  closeModelMenu();
   clearLlmKeyReveal();
   hideGrant();
   byId('llm-key').value = '';
@@ -4942,6 +5123,7 @@ window.addEventListener('resize', () => {
   resizeAskInput();
   resizeSearchInput();
   clampAskPanel();
+  if (llmModelMenuOpen) positionModelMenuFallback();
 });
 
 byId('search-mode').addEventListener('click', () => setMode('search'));
@@ -5339,8 +5521,17 @@ byId('llm-idle-unload')?.addEventListener('change', (event) => {
   }
   syncLlmDirty();
 });
+byId('llm-model').addEventListener('focus', () => {
+  if (availableModelsFor().length) openModelMenu();
+});
+byId('llm-model').addEventListener('click', () => {
+  if (availableModelsFor().length) openModelMenu();
+});
 byId('llm-model').addEventListener('input', () => {
   const mod = byId('llm-model').value.trim();
+  llmModelActiveIdx = -1;
+  if (availableModelsFor().length) openModelMenu();
+  else renderModelMenu();
   syncDefaultProfileLabel(mod);
   renderSpendUi();
   clearTimeout(llmModelDebounce);
@@ -5348,6 +5539,38 @@ byId('llm-model').addEventListener('input', () => {
     refreshModelCapabilities({ queryApi: true });
     refreshPricingForForm({ force: false });
   }, 250);
+});
+byId('llm-model').addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowDown') {
+    if (!availableModelsFor().length) return;
+    event.preventDefault();
+    if (!llmModelMenuOpen) openModelMenu();
+    if (llmModelRanked.length) {
+      llmModelActiveIdx = llmModelActiveIdx < llmModelRanked.length - 1 ? llmModelActiveIdx + 1 : 0;
+      syncModelActiveOption();
+    }
+  } else if (event.key === 'ArrowUp') {
+    if (!availableModelsFor().length) return;
+    event.preventDefault();
+    if (!llmModelMenuOpen) openModelMenu();
+    if (llmModelRanked.length) {
+      llmModelActiveIdx = llmModelActiveIdx > 0 ? llmModelActiveIdx - 1 : llmModelRanked.length - 1;
+      syncModelActiveOption();
+    }
+  } else if (event.key === 'Enter' && llmModelMenuOpen && llmModelActiveIdx >= 0 && llmModelRanked[llmModelActiveIdx]) {
+    event.preventDefault();
+    selectModelChoice(llmModelRanked[llmModelActiveIdx].id);
+  } else if (event.key === 'Escape' && llmModelMenuOpen) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeModelMenu();
+  }
+});
+byId('llm-model').addEventListener('blur', (event) => {
+  const combo = byId('llm-model')?.closest('.model-combo');
+  const menu = byId('llm-model-menu');
+  if (event.relatedTarget && (combo?.contains(event.relatedTarget) || menu?.contains(event.relatedTarget))) return;
+  closeModelMenu();
 });
 byId('llm-model').addEventListener('change', () => {
   const mod = byId('llm-model').value.trim();
@@ -5357,6 +5580,35 @@ byId('llm-model').addEventListener('change', () => {
   refreshModelCapabilities({ queryApi: true });
   refreshPricingForForm({ force: true });
 });
+byId('llm-model-toggle')?.addEventListener('mousedown', (event) => {
+  event.preventDefault();
+});
+byId('llm-model-toggle')?.addEventListener('click', () => {
+  if (llmModelMenuOpen) {
+    closeModelMenu();
+  } else if (availableModelsFor().length) {
+    byId('llm-model').focus();
+    openModelMenu();
+  }
+});
+byId('llm-model-menu')?.addEventListener('mousedown', (event) => {
+  const opt = event.target?.closest?.('.model-combo-opt');
+  if (opt) event.preventDefault();
+});
+byId('llm-model-menu')?.addEventListener('click', (event) => {
+  const opt = event.target?.closest?.('.model-combo-opt');
+  if (opt?.dataset.modelId) selectModelChoice(opt.dataset.modelId);
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!llmModelMenuOpen) return;
+  const combo = byId('llm-model')?.closest('.model-combo');
+  const menu = byId('llm-model-menu');
+  if (combo?.contains(event.target) || menu?.contains(event.target)) return;
+  closeModelMenu();
+}, true);
+dialog.querySelector('.settings-body')?.addEventListener('scroll', () => {
+  if (llmModelMenuOpen) positionModelMenuFallback();
+}, { passive: true });
 byId('llm-context-slider').addEventListener('input', () => {
   const step = llmCurrentSteps[Number(byId('llm-context-slider').value)];
   if (step) byId('llm-context').value = String(step);
@@ -5429,7 +5681,35 @@ byId('llm-profile-select').addEventListener('change', (event) => {
 byId('llm-new').addEventListener('click', newLlmProfile);
 byId('llm-delete').addEventListener('click', deleteLlmProfile);
 byId('llm-save').addEventListener('click', saveLlm);
+byId('llm-system-prompt-override')?.addEventListener('change', (event) => {
+  const input = byId('llm-system-prompt');
+  if (!input) return;
+  const override = !!event.target.checked;
+  if (override) {
+    llmGlobalPromptDraft = normalizedSystemPromptInput(input.value);
+    if (!llmProfilePromptTouched) {
+      llmProfilePromptDraft = llmGlobalPromptDraft;
+      llmProfilePromptTouched = true;
+    }
+    input.value = llmProfilePromptDraft || YTCT.AI_SYSTEM_PROMPT;
+  } else {
+    llmProfilePromptDraft = normalizedSystemPromptInput(input.value);
+    llmProfilePromptTouched = true;
+    input.value = llmGlobalPromptDraft || YTCT.AI_SYSTEM_PROMPT;
+  }
+  syncSystemPromptScopeLabel();
+  syncSystemPromptResetBtn();
+  syncLlmDirty();
+});
 byId('llm-system-prompt')?.addEventListener('input', () => {
+  const input = byId('llm-system-prompt');
+  const normalized = normalizedSystemPromptInput(input?.value || '');
+  if (byId('llm-system-prompt-override')?.checked) {
+    llmProfilePromptDraft = normalized;
+    llmProfilePromptTouched = true;
+  } else {
+    llmGlobalPromptDraft = normalized;
+  }
   syncSystemPromptResetBtn();
   syncLlmDirty();
 });
@@ -5437,6 +5717,12 @@ byId('llm-system-prompt-reset')?.addEventListener('click', () => {
   const input = byId('llm-system-prompt');
   if (!input) return;
   input.value = YTCT.AI_SYSTEM_PROMPT;
+  if (byId('llm-system-prompt-override')?.checked) {
+    llmProfilePromptDraft = '';
+    llmProfilePromptTouched = true;
+  } else {
+    llmGlobalPromptDraft = '';
+  }
   syncSystemPromptResetBtn();
   syncLlmDirty();
   input.focus();
