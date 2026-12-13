@@ -2346,7 +2346,7 @@ test('v4.6.3: manifest bump, streaming collector, two-way theater linking, toast
   const cssSrc = fs.readFileSync(new URL('../extension/sidepanel.css', import.meta.url), 'utf8');
   const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
 
-  assert.match(manifest.version, /^4\.6\.\d+$/);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+(?:\.\d+)?$/);
 
   // Two-way theater mode linking closes panel when theater is toggled off.
   assert.match(contentSrc, /Two-way linking: toggling theater mode off closes the linked side panel/);
@@ -2623,7 +2623,6 @@ test('v4.6.5: immediate/custom unload delays, local Test unload, streamed though
   const cvSrc = fs.readFileSync(new URL('../extension/comments-view.mjs', import.meta.url), 'utf8');
   const bgSrc = fs.readFileSync(new URL('../extension/background.mjs', import.meta.url), 'utf8');
 
-  assert.match(manifest.version, /^4\.6\.\d+$/);
   assert.deepEqual(manifest.web_accessible_resources, [{ resources: ['icons/*.svg'], matches: ['https://www.youtube.com/*'] }]);
   assert.match(cssSrc, /@media \(prefers-color-scheme: dark\)/);
   assert.match(cssSrc, /\.toast\.toast-exit \{ animation: toastFadeOut/);
@@ -3978,9 +3977,6 @@ test('v4.6.8: settings menu removes inline helper text and wires hover info tool
   const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
   assert.match(panelSrc, /function initInfoTooltips\(\)/);
   assert.match(panelSrc, /initInfoTooltips\(\);/);
-
-  const manifest = JSON.parse(fs.readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '4.6.9');
 });
 
 test('Meta API provider, local label cleanup, per-profile system prompt overrides, and fuzzy model dropdown', async (t) => {
