@@ -88,6 +88,7 @@
       maxComments,
       oversizedThreshold,
       oversizedCollectSort: options.oversizedCollectSort === 'newest' ? 'newest' : 'top',
+      preferredSort: options.preferredSort === 'newest' ? 'newest' : 'top',
       directExport: options.directExport === true,
       comments: new Map(),
       avatars: Object.create(null),
@@ -120,6 +121,8 @@
       sortApplied: '',
       sortConfirmed: false,
       switchedFromTop: false,
+      skipInitialTopPage: false,
+      deferredNewestOpt: null,
       fallbackNewestToken: null,
       fallbackNewestUsed: false,
       reported: 0,
@@ -654,7 +657,7 @@
     return opts.length ? opts : null;
   }
 
-  function applySortSwitch(opts) {
+  function applySortSwitch(opts, { fromPageResponse = false } = {}) {
     if (!opts || state.sortRequested) return;
     // When a section clearly exceeds the configured in-panel cap, default to Top comments
     // so the cap captures highest-value comments unless the user explicitly prefers Newest.
@@ -662,10 +665,70 @@
       && state.reported > 0 && state.oversizedThreshold > 0
       && state.reported > state.oversizedThreshold;
     const wantTop = exceedsCap && state.oversizedCollectSort !== 'newest';
+    const topOpt = opts.find((o) => /top/i.test(o.title)) || opts[0];
     const newestOpt = opts.find((o) => /new/i.test(o.title)) || null;
-    const chosen = wantTop
-      ? (opts.find((o) => /top/i.test(o.title)) || opts[0])
-      : newestOpt;
+    const wantFirstPageTop = !state.incremental && !state.directExport && state.preferredSort !== 'newest';
+    const wantFirstPageNewest = !state.incremental && !state.directExport && state.preferredSort === 'newest';
+
+    // When the side panel is viewing Top or Timestamps on a normal (or oversized-newest) video,
+    // harvest YouTube's default Top page 1 first, then switch to Newest for subsequent pages so
+    // top-of-feed comments appear immediately with minimal injection above the scroll position.
+    if (!wantTop && wantFirstPageTop && newestOpt) {
+      if (!fromPageResponse) {
+        state.deferredNewestOpt = newestOpt;
+        return;
+      }
+      state.sortRequested = true;
+      state.deferredNewestOpt = null;
+      if (newestOpt.selected) {
+        state.sortApplied = newestOpt.title;
+        state.sortConfirmed = true;
+        return;
+      }
+      for (const q of state.queue) {
+        if (q.parent) continue;
+        state.seenTokens.add(q.key);
+        state.queuedKeys.delete(q.key);
+      }
+      state.queue = state.queue.filter((q) => q.parent);
+      const key = tokenKey(newestOpt.endpoint, newestOpt.token);
+      state.seenTokens.delete(key);
+      state.queuedKeys.add(key);
+      state.switchedFromTop = true;
+      state.skipInitialTopPage = false;
+      state.queue.unshift({ key, token: newestOpt.token, parent: null, endpoint: newestOpt.endpoint, isSort: true });
+      state.sortApplied = newestOpt.title;
+      return;
+    }
+
+    // Oversized video configured for Top while the side panel is in Newest:
+    // grab page 1 in Newest order first, then continue pass 1 with Top comments.
+    if (wantTop && wantFirstPageNewest && newestOpt && topOpt && newestOpt.token !== topOpt.token) {
+      state.sortRequested = true;
+      for (const q of state.queue) {
+        if (q.parent) continue;
+        state.seenTokens.add(q.key);
+        state.queuedKeys.delete(q.key);
+      }
+      state.queue = state.queue.filter((q) => q.parent);
+      const key = tokenKey(newestOpt.endpoint, newestOpt.token);
+      state.seenTokens.delete(key);
+      state.queuedKeys.add(key);
+      state.switchedFromTop = true;
+      state.skipInitialTopPage = true;
+      state.queue.unshift({
+        key,
+        token: newestOpt.token,
+        parent: null,
+        endpoint: newestOpt.endpoint,
+        isSort: true,
+        thenSwitchTo: topOpt,
+      });
+      state.sortApplied = topOpt.title;
+      return;
+    }
+
+    const chosen = wantTop ? topOpt : newestOpt;
     if (!chosen) return;
     if (wantTop && newestOpt && newestOpt.token !== chosen.token) {
       state.fallbackNewestToken = { token: newestOpt.token, endpoint: newestOpt.endpoint, title: newestOpt.title };
@@ -686,6 +749,7 @@
     state.seenTokens.delete(key);
     state.queuedKeys.add(key);
     state.switchedFromTop = !wantTop;
+    state.skipInitialTopPage = state.incremental || (!state.directExport && !wantTop && wantFirstPageNewest);
     state.queue.unshift({ key: key, token: chosen.token, parent: null, endpoint: chosen.endpoint, isSort: true });
     state.sortApplied = chosen.title;
   }
@@ -756,8 +820,12 @@
     if (!parentId) {
       const headerCount = extractHeaderCount(data);
       if (headerCount > 0) state.reported = headerCount;
-      if (!state.sortRequested) applySortSwitch(detectSort(data, ep));
-      if (state.incremental && state.switchedFromTop && !state.sortConfirmed) return 0;
+      if (!state.sortRequested) {
+        const detected = detectSort(data, ep);
+        if (detected) applySortSwitch(detected, { fromPageResponse: true });
+        else if (state.deferredNewestOpt) applySortSwitch([state.deferredNewestOpt], { fromPageResponse: true });
+      }
+      if ((state.incremental || state.skipInitialTopPage) && state.switchedFromTop && !state.sortConfirmed) return 0;
     }
     const updatedReplyIds = new Set();
     if (state.incremental && !parentId && state.knownTopIds) {
@@ -818,7 +886,7 @@
         if (stopTop) purgeTopQueue();
       }
       for (const t of collectTokens(items, parentId, ep)) {
-        if (fromCapture && !parentId && !t.parent && state.switchedFromTop) continue;
+        if (!parentId && !t.parent && state.switchedFromTop && (fromCapture || !state.sortConfirmed)) continue;
         if (state.incremental && !parentId) {
           if (!t.parent && stopTop) continue;
           if (t.parent && state.knownTopIds?.has(t.parent) && !updatedReplyIds.has(t.parent)) continue;
@@ -1061,6 +1129,25 @@
       if (entry.isSort) state.sortConfirmed = true;
       const previousSort = !parentId && !entry.isSort && !alreadySwitched && state.switchedFromTop;
       const added = ingest(data, parentId, entry.endpoint, previousSort, items);
+      if (!parentId && entry.thenSwitchTo) {
+        const topOpt = entry.thenSwitchTo;
+        const nextNewest = state.queue.find((item) => !item.parent && !item.isSort);
+        if (nextNewest) {
+          state.fallbackNewestToken = { token: nextNewest.token, endpoint: nextNewest.endpoint, title: 'Newest first' };
+        }
+        for (const q of state.queue) {
+          if (q.parent) continue;
+          state.seenTokens.add(q.key);
+          state.queuedKeys.delete(q.key);
+        }
+        state.queue = state.queue.filter((q) => q.parent);
+        const topKey = tokenKey(topOpt.endpoint, topOpt.token);
+        state.seenTokens.delete(topKey);
+        state.queuedKeys.add(topKey);
+        state.switchedFromTop = false;
+        state.skipInitialTopPage = false;
+        state.queue.unshift({ key: topKey, token: topOpt.token, parent: null, endpoint: topOpt.endpoint, isSort: true });
+      }
       if (parentId) queueReplyFallback(data, entry);
       state.requests++;
       state.seenTokens.add(entry.key);
@@ -2316,9 +2403,10 @@
       const incremental = message.refresh === true && Array.isArray(message.knownIds) && message.knownIds.length > 0;
       const limitMB = normalizeLimitMB(message.commentSizeLimitMB);
       const oversizedCollectSort = message.oversizedCollectSort === 'newest' ? 'newest' : 'top';
+      const preferredSort = message.preferredSort === 'newest' ? 'newest' : 'top';
       if (!activeCollection) {
         if (message.fresh === true || incremental || state.comments.size === 0) {
-          Object.assign(state, createCollectionState({ limitMB, oversizedCollectSort }));
+          Object.assign(state, createCollectionState({ limitMB, oversizedCollectSort, preferredSort }));
           if (incremental) {
             const maxIds = state.maxComments;
             state.incremental = true;
@@ -2343,6 +2431,7 @@
           state.maxComments = limitMB * 5000;
           state.oversizedThreshold = Math.min(state.maxComments, Math.floor(state.limitBytes / 320));
           state.oversizedCollectSort = oversizedCollectSort;
+          state.preferredSort = preferredSort;
         }
       }
       const result = await run(message.background === true);

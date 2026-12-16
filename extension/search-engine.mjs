@@ -426,3 +426,58 @@ export function textHash(text) {
   }
   return (h >>> 0).toString(36);
 }
+
+// Chromium on Windows logs a warning (crbug.com/369219127) whenever
+// `navigator.gpu.requestAdapter(options)` receives a `powerPreference` property
+// (even from Emscripten/ONNX Runtime Web's internal Dawn adapter glue).
+export function sanitizeWebGpuAdapterOptions(options, nav = globalThis.navigator) {
+  if (!options || typeof options !== 'object') return options;
+  if (!('powerPreference' in options)) return options;
+  const platform = String(nav?.userAgentData?.platform || nav?.platform || '');
+  const ua = String(nav?.userAgent || '');
+  const isWindows = /\bwin(?:dows|32|64)?\b/i.test(platform) || /\bwindows\b/i.test(ua);
+  if (!isWindows && options.powerPreference !== undefined) return options;
+  const cleaned = {};
+  for (const [k, v] of Object.entries(options)) {
+    if (k === 'powerPreference') continue;
+    if (v !== undefined) cleaned[k] = v;
+  }
+  return Object.keys(cleaned).length ? cleaned : undefined;
+}
+
+export function patchWebGpuRequestAdapter(nav = globalThis.navigator) {
+  const gpu = nav?.gpu;
+  if (!gpu || typeof gpu.requestAdapter !== 'function') return false;
+  if (gpu.requestAdapter.__ytctPatched) return true;
+  const orig = gpu.requestAdapter;
+  const wrapped = function requestAdapter(options) {
+    const clean = sanitizeWebGpuAdapterOptions(options, nav);
+    const target = this || gpu;
+    return clean === undefined ? orig.call(target) : orig.call(target, clean);
+  };
+  wrapped.__ytctPatched = true;
+  try {
+    gpu.requestAdapter = wrapped;
+    if (gpu.requestAdapter === wrapped) return true;
+  } catch {}
+  try {
+    Object.defineProperty(gpu, 'requestAdapter', {
+      value: wrapped,
+      configurable: true,
+      writable: true,
+    });
+    if (gpu.requestAdapter === wrapped) return true;
+  } catch {}
+  try {
+    const proto = Object.getPrototypeOf(gpu);
+    if (proto && proto !== Object.prototype) {
+      Object.defineProperty(proto, 'requestAdapter', {
+        value: wrapped,
+        configurable: true,
+        writable: true,
+      });
+      if (gpu.requestAdapter === wrapped) return true;
+    }
+  } catch {}
+  return false;
+}

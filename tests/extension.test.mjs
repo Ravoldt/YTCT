@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import test from 'node:test';
 import '../extension/common.js';
 import {
-  AUTO_SCROLL_EASING, CommentsView, computeExpandedCommentPauseMs, computeSteppedAutoScrollPlan,
-  countVisibleWordsInElement, countWords, cubicBezierEase, parsePublishedAgeSeconds,
+  AUTO_SCROLL_EASING, CommentsView, classifyNewCommentMarks, computeExpandedCommentPauseMs,
+  computeNewScrollbarMarkers, computeSteppedAutoScrollPlan, countVisibleWordsInElement, countWords,
+  cubicBezierEase, parsePublishedAgeSeconds, visibleRootIds,
 } from '../extension/comments-view.mjs';
 import { extractCitedCommentIds, extractCitedCommentPairs, renderAnswer } from '../extension/answer-view.mjs';
 import { normalizeEntry } from '../extension/export-entry.mjs';
@@ -33,7 +34,8 @@ import { parseOllamaShow, readChatStream } from '../extension/ollama.mjs';
 import { askRemote, isContextError, messageTokens, parseReportedTokenLimit } from '../extension/remote.mjs';
 import {
   computeDatasetStats, cosineInt8, defaultFilters, diagnoseFilters, fuseSearchResults,
-  fuzzyMatchScore, quantizeVector, recordPassesFilters, threadPassesThreadFilters, validateRegex,
+  fuzzyMatchScore, patchWebGpuRequestAdapter, quantizeVector, recordPassesFilters,
+  sanitizeWebGpuAdapterOptions, threadPassesThreadFilters, validateRegex,
 } from '../extension/search-engine.mjs';
 
 function fakeChrome(t, profiles, keys = {}) {
@@ -2532,12 +2534,11 @@ test('v4.6.4: merged view/sort dropdown, unified sync/auto-scroll pill, duration
   assert.match(panelSrc, /chrome\.windows\?\.onFocusChanged\?\.addListener/);
   assert.match(contentSrc, /event: 'visibility', key: source\.key, visible: isVisible/);
 
-  // Newest sort auto-collects new comments without waiting for manual refresh (with loop guard & scroll anchoring).
-  assert.match(panelSrc, /function canAutoRefreshNewest\(/);
-  assert.match(panelSrc, /function maybeAutoRefreshNewest\(/);
-  assert.match(panelSrc, /if \(diff > 0\) maybeAutoRefreshNewest\(current, live\);/);
-  assert.match(panelSrc, /if \(item\.dataset\.viewMode === 'newest' && state\?\.entry && !state\.entry\.streaming\)/);
-  assert.match(panelSrc, /const preserveScroll = wasAutoRefresh && viewer\.list\.scrollTop > 24;/);
+  // Configurable auto-refresh collects new comments across all view modes (with loop guard & scroll anchoring).
+  assert.match(panelSrc, /function canAutoRefresh\(/);
+  assert.match(panelSrc, /function maybeAutoRefresh\(/);
+  assert.match(panelSrc, /maybeAutoRefresh\(current, \{ liveCount: live \}\);/);
+  assert.match(panelSrc, /const preserveScroll = wasAutoRefresh \|\| viewer\.list\.scrollTop > 24;/);
 });
 
 test('v4.6.5: immediate/custom unload delays, local Test unload, streamed thoughts (OpenAI/Gemini/Ollama), timestamp scroll animation, dark mode, toast fade, and history navigation', async (t) => {
@@ -4167,4 +4168,813 @@ test('Meta API provider, local label cleanup, per-profile system prompt override
   assert.match(html, /id="llm-model-menu"[^>]*popover="manual"[^>]*role="listbox"/);
   assert.match(panelSrc, /rankModelChoices\(/);
   assert.match(panelSrc, /function openModelMenu\(/);
+});
+
+test('Item 4: WebGPU requestAdapter patch strips powerPreference on Windows and undefined options', async () => {
+  // 1. Direct option sanitization checks.
+  const winNav = { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', userAgentData: { platform: 'Windows' } };
+  const macNav = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', userAgentData: { platform: 'macOS' } };
+  assert.equal(sanitizeWebGpuAdapterOptions({ powerPreference: 'high-performance' }, winNav), undefined);
+  assert.deepEqual(
+    sanitizeWebGpuAdapterOptions({ featureLevel: 'core', powerPreference: 'high-performance', forceFallbackAdapter: false }, winNav),
+    { featureLevel: 'core', forceFallbackAdapter: false },
+  );
+  assert.deepEqual(
+    sanitizeWebGpuAdapterOptions({ powerPreference: 'high-performance' }, macNav),
+    { powerPreference: 'high-performance' },
+  );
+  assert.equal(sanitizeWebGpuAdapterOptions({ powerPreference: undefined }, macNav), undefined);
+
+  // 2. Patching navigator.gpu.requestAdapter (including idempotency and prototype fallback).
+  const receivedArgs = [];
+  const winGpuNav = {
+    ...winNav,
+    gpu: {
+      requestAdapter(...args) {
+        receivedArgs.push(args);
+        return Promise.resolve({ name: 'mock-adapter' });
+      },
+    },
+  };
+  assert.equal(patchWebGpuRequestAdapter(winGpuNav), true);
+  assert.equal(patchWebGpuRequestAdapter(winGpuNav), true); // Idempotent
+  await winGpuNav.gpu.requestAdapter({ powerPreference: 'low-power' });
+  await winGpuNav.gpu.requestAdapter({ featureLevel: 'core', powerPreference: 'high-performance', forceFallbackAdapter: false });
+  assert.deepEqual(receivedArgs, [
+    [],
+    [{ featureLevel: 'core', forceFallbackAdapter: false }],
+  ]);
+
+  // Prototype-only GPU object (non-writable own property simulation via getter-less prototype).
+  const protoCalls = [];
+  class FakeGPU {
+    requestAdapter(...args) {
+      protoCalls.push(args);
+      return Promise.resolve({ ok: true });
+    }
+  }
+  const protoGpu = Object.preventExtensions(new FakeGPU());
+  const protoNav = { ...winNav, gpu: protoGpu };
+  assert.equal(patchWebGpuRequestAdapter(protoNav), true);
+  await protoGpu.requestAdapter({ powerPreference: 'high-performance', forceFallbackAdapter: true });
+  assert.deepEqual(protoCalls, [[{ forceFallbackAdapter: true }]]);
+
+  // 3. search-worker.mjs patches requestAdapter before importing transformers.min.js.
+  const workerSrc = fs.readFileSync(new URL('../extension/search-worker.mjs', import.meta.url), 'utf8');
+  assert.match(workerSrc, /import \{[^}]*patchWebGpuRequestAdapter[^}]*\} from '\.\/search-engine\.mjs'/);
+  assert.ok(
+    workerSrc.indexOf('patchWebGpuRequestAdapter()') < workerSrc.indexOf("import('./vendor/transformers/transformers.min.js')"),
+    'patchWebGpuRequestAdapter() must run before transformers.min.js loads',
+  );
+});
+
+test('Items 1 & 2: Ask overlay keeps comments stationary, scrollTo respects obstruction, and Read more / replies auto-reveal into view', () => {
+  // 1. Structural & CSS overlay verification.
+  const html = fs.readFileSync(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../extension/sidepanel.css', import.meta.url), 'utf8');
+  const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
+  const stageMatch = /<div id="feed-stage" class="feed-stage">[\s\S]*?<main id="comments"[\s\S]*?<div id="ask-overlay-stack" class="ask-overlay-stack">[\s\S]*?<section id="ai"[\s\S]*?<section id="telemetry-drawer"[\s\S]*?<\/div>\s*<\/div>/.exec(html);
+  assert.ok(stageMatch, '#comments and #ask-overlay-stack (#ai + #telemetry-drawer) must be inside #feed-stage');
+  assert.match(css, /\.feed-stage\s*\{[^}]*position:\s*relative;/);
+  assert.match(css, /\.ask-overlay-stack\s*\{[^}]*position:\s*absolute;[^}]*bottom:\s*0;/);
+  const setModeBlock = panelSrc.slice(panelSrc.indexOf('function setMode('), panelSrc.indexOf('function updateComposer('));
+  assert.match(setModeBlock, /const savedScrollTop = viewer\?\.list \? viewer\.list\.scrollTop : 0;/);
+  assert.doesNotMatch(setModeBlock, /viewer\.setSearchState\(\{\s*query:\s*''\s*\}\)/, 'entering Ask must not reset search query or scroll feed');
+  assert.match(panelSrc, /getBottomObstruction:/);
+
+  // 2. Behavioral CommentsView test with simulated layout geometry.
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined;
+
+  const rowTopMap = new Map();
+  const rowHeightMap = new Map();
+  let obstructionPx = 0;
+
+  const makeNode = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentElement: null,
+      style: { setProperty() {} },
+      dataset: {},
+      textContent: '',
+      hidden: false,
+      checked: false,
+      disabled: false,
+      scrollTop: 0,
+      clientHeight: 400,
+      scrollHeight: 1600,
+      clientWidth: 340,
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : !!f;
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') {
+            if (item.tagName === 'FRAGMENT') {
+              this.append(...item.children);
+            } else {
+              item.parentElement = this;
+              this.children.push(item);
+            }
+          }
+        }
+      },
+      prepend(...items) {
+        for (const item of [...items].reverse()) {
+          if (item && typeof item === 'object') {
+            item.parentElement = this;
+            this.children.unshift(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      closest(sel) {
+        let cur = this;
+        const cls = sel.startsWith('.') ? sel.slice(1) : '';
+        while (cur) {
+          if (cls && cur.classList?.contains(cls)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith('.') ? sel.slice(1) : '';
+        const walk = (el) => {
+          for (const ch of el.children || []) {
+            if (cls && ch.classList?.contains(cls)) return ch;
+            const found = walk(ch);
+            if (found) return found;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type) {
+        for (const fn of listeners.get(type) || []) fn({ target: this, preventDefault() {}, stopPropagation() {} });
+      },
+      getBoundingClientRect() {
+        if (this === list) return { top: 0, bottom: 400, left: 0, right: 340, height: 400 };
+        if (this.classList.contains('thread')) {
+          const articles = [];
+          const collect = (el) => {
+            for (const ch of el.children || []) {
+              if (ch.dataset?.commentId) articles.push(ch);
+              collect(ch);
+            }
+          };
+          collect(this);
+          if (!articles.length) return { top: 0, bottom: 0, left: 0, right: 340, height: 0 };
+          const tops = articles.map((a) => a.getBoundingClientRect().top);
+          const bots = articles.map((a) => a.getBoundingClientRect().bottom);
+          const top = Math.min(...tops);
+          const bottom = Math.max(...bots);
+          return { top, bottom, left: 0, right: 340, height: bottom - top };
+        }
+        const cid = this.dataset?.commentId;
+        if (cid && rowTopMap.has(cid)) {
+          const top = rowTopMap.get(cid) - list.scrollTop;
+          const h = rowHeightMap.get(cid) ?? 80;
+          return { top, bottom: top + h, left: 0, right: 340, height: h };
+        }
+        return { top: 0, bottom: 80, left: 0, right: 340, height: 80 };
+      },
+    };
+    return node;
+  };
+  let list;
+  globalThis.document = {
+    documentElement: makeNode('html'),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createDocumentFragment: () => makeNode('fragment'),
+  };
+  try {
+    list = makeNode('main');
+    const view = new CommentsView({
+      list,
+      count: makeNode('span'),
+      follow: makeNode('button'),
+      timestampOnly: makeNode('input'),
+      seek: async () => true,
+      getBottomObstruction: () => obstructionPx,
+    });
+    view.setSettings({ ...YTCT.settingsDefaults, replyBatch: 2 });
+    view.reset('video:revealtest1');
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'c1', author: 'a', text: 'First comment', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Near bottom comment that expands when Read more is clicked', likes: '40' },
+          { id: 'r1', parent: 'c2', author: 'r1', text: 'First reply', likes: '5' },
+          { id: 'r2', parent: 'c2', author: 'r2', text: 'Second reply', likes: '4' },
+          { id: 'r3', parent: 'c2', author: 'r3', text: 'Third reply', likes: '3' },
+          { id: 'c3', author: 'c', text: 'Comment lower down for overlay scrollTo test', likes: '30' },
+        ],
+      },
+    });
+
+    // Place c2 near the bottom (top=320, expanded height=180 -> bottom=500 > 400 - 8).
+    rowTopMap.set('c1', 20); rowHeightMap.set('c1', 80);
+    rowTopMap.set('c2', 320); rowHeightMap.set('c2', 180);
+    rowTopMap.set('c3', 700); rowHeightMap.set('c3', 70);
+    list.scrollTop = 0;
+
+    // Clicking Read more on c2 scrolls it up so bottom lands at 400 - 8 = 392 (delta = 500 - 392 = 108).
+    view.nodes.get('c2').more.dispatch('click');
+    assert.equal(list.scrollTop, 108, 'Read more expansion near bottom must scroll full comment into view');
+
+    // Tall Read more comment (height=600 > viewport 400) caps scroll so comment top stays at margin 8 (never off top).
+    list.scrollTop = 0;
+    view.full.delete('c2');
+    rowTopMap.set('c2', 320); rowHeightMap.set('c2', 600);
+    view.nodes.get('c2').more.dispatch('click');
+    assert.equal(list.scrollTop, 312, 'giant Read more comment must stop with top at viewport top + 8');
+
+    // Opening replies on c2 pushes c2 up to reveal newly opened replies (r1, r2).
+    list.scrollTop = 0;
+    rowTopMap.set('c2', 300); rowHeightMap.set('c2', 70);
+    rowTopMap.set('r1', 370); rowHeightMap.set('r1', 60);
+    rowTopMap.set('r2', 430); rowHeightMap.set('r2', 60);
+    rowTopMap.set('r3', 490); rowHeightMap.set('r3', 60);
+    const replyToggle = view.nodes.get('c2').actions.children.find((b) => b.classList?.contains('reply-toggle'));
+    assert.ok(replyToggle, 'reply toggle must exist');
+    replyToggle.dispatch('click');
+    // Thread bottom is 490, visibleBottom - 8 = 392 => delta = 98 (c2 stays visible at 300 - 98 = 202).
+    assert.equal(list.scrollTop, 98, 'opening replies must push parent up to show newly revealed replies');
+
+    // Clicking "Show 1 more reply" reveals r3 even if parent c2 is scrolled off top!
+    list.scrollTop = 330; // c2 top is now -30, r2 bottom is 160, r3 will sit at 490-330=160..220; push lower to test scroll:
+    rowTopMap.set('r3', 680); rowHeightMap.set('r3', 90); // r3 at 350..440 (overflows bottom 392 by 48)
+    const threadEl = view.nodes.get('c2').element.closest('.thread');
+    const replyList = threadEl.querySelector('.reply-list');
+    const showMoreBtn = replyList.children[replyList.children.length - 1];
+    assert.match(showMoreBtn.textContent, /Show 1 more reply/);
+    showMoreBtn.dispatch('click');
+    assert.equal(list.scrollTop, 378, 'Show more replies must scroll newly revealed reply into view using new reply as anchor');
+
+    // Ask overlay obstruction (220px at bottom -> visibleBottom = 180): scrollTo places c3 above the overlay!
+    obstructionPx = 220;
+    list.scrollTop = 0;
+    rowTopMap.set('c3', 260); rowHeightMap.set('c3', 60); // 260..320 sits behind Ask overlay (bottom 180)
+    assert.equal(view.isVisibleInList('c3'), false, 'comment hidden behind Ask overlay is not visible');
+    view.scrollTo(view.nodes.get('c3').element);
+    // visibleBottom - margin = 180 - 8 = 172 => scrollTop = 320 - 172 = 148
+    assert.equal(list.scrollTop, 148, 'scrollTo must reveal cited comment above the Ask overlay');
+    assert.equal(view.isVisibleInList('c3'), true, 'comment is visible after scrolling above Ask overlay');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('Item 3: auto-refresh settings, default sort, seen-comment New badges (top-down & bottom-up), non-jumping collection, and sort-matched first page', () => {
+  // 1. Settings defaults & wiring.
+  assert.equal(YTCT.settingsDefaults.defaultViewMode, 'top');
+  assert.equal(YTCT.settingsDefaults.autoRefreshEnabled, false);
+  assert.equal(YTCT.settingsDefaults.autoRefreshMinNew, 5);
+  assert.equal(YTCT.settingsDefaults.autoRefreshMinutes, 5);
+
+  // 2. Pure seen-comment New badge classification across all reading patterns.
+  // Initial load: nothing marked.
+  assert.deepEqual([...classifyNewCommentMarks({ visibleIds: ['a', 'b', 'c'], prevIds: new Set(), seenIds: new Set(['a']) })], []);
+  assert.deepEqual([...classifyNewCommentMarks({ visibleIds: ['a', 'b', 'c'], prevIds: new Set(['a', 'b']), seenIds: new Set() })], []);
+
+  // Top-down reading: viewed [a, b, c], unread [d, e].
+  // Insert topNew above a, midNew between a and c, belowNew below c.
+  const topDownMarks = classifyNewCommentMarks({
+    visibleIds: ['topNew', 'a', 'b', 'midNew', 'c', 'd', 'belowNew', 'e'],
+    prevIds: new Set(['a', 'b', 'c', 'd', 'e']),
+    seenIds: new Set(['a', 'b', 'c']),
+  });
+  assert.deepEqual([...topDownMarks].sort(), ['midNew', 'topNew']);
+  assert.equal(topDownMarks.has('belowNew'), false, 'comments sorted below last seen must not be marked');
+
+  // Bottom-up reading: prev was [a, b, c, d, e, f], user jumped to bottom and read [d, e, f].
+  // upperNew lands in unread upper area [a..c] -> NOT marked; betweenNew lands between d & f -> MARKED; belowNew below f -> NOT marked.
+  const bottomUpMarks = classifyNewCommentMarks({
+    visibleIds: ['a', 'upperNew', 'b', 'c', 'd', 'betweenNew', 'e', 'f', 'belowNew'],
+    prevIds: new Set(['a', 'b', 'c', 'd', 'e', 'f']),
+    seenIds: new Set(['d', 'e', 'f']),
+  });
+  assert.deepEqual([...bottomUpMarks], ['betweenNew']);
+  assert.equal(bottomUpMarks.has('upperNew'), false, 'bottom-up unread upper region must not be marked');
+  assert.equal(bottomUpMarks.has('belowNew'), false);
+
+  // 3. CommentsView defaultViewMode + scroll anchoring at scrollTop === 0 + New badge rendering during streaming/refresh.
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined;
+  const heightById = new Map();
+  let list;
+  const makeNode = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentElement: null,
+      style: { setProperty() {} },
+      dataset: {},
+      textContent: '',
+      hidden: false,
+      checked: false,
+      disabled: false,
+      scrollTop: 0,
+      clientHeight: 300,
+      scrollHeight: 1000,
+      clientWidth: 340,
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : !!f;
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') {
+            if (item.tagName === 'FRAGMENT') this.append(...item.children);
+            else { item.parentElement = this; this.children.push(item); }
+          }
+        }
+      },
+      prepend(...items) {
+        for (const item of [...items].reverse()) {
+          if (item && typeof item === 'object') { item.parentElement = this; this.children.unshift(item); }
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      closest: () => null,
+      querySelector: () => null,
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type) { for (const fn of listeners.get(type) || []) fn({ target: this }); },
+      getBoundingClientRect() {
+        if (this === list) return { top: 0, bottom: 300, left: 0, right: 340, height: 300 };
+        const cid = this.dataset?.commentId;
+        if (cid) {
+          // Compute cumulative top based on current DOM order inside list.
+          let y = 0;
+          for (const thread of list.children) {
+            const art = thread.children?.[0];
+            const id = art?.dataset?.commentId;
+            const h = heightById.get(id) ?? 100;
+            if (id === cid) return { top: y - list.scrollTop, bottom: y + h - list.scrollTop, left: 0, right: 340, height: h };
+            y += h;
+          }
+        }
+        return { top: 0, bottom: 100, left: 0, right: 340, height: 100 };
+      },
+    };
+    return node;
+  };
+  globalThis.document = {
+    documentElement: makeNode('html'),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createDocumentFragment: () => makeNode('fragment'),
+  };
+  try {
+    list = makeNode('main');
+    const view = new CommentsView({
+      list, count: makeNode('span'), follow: makeNode('button'),
+      timestampOnly: makeNode('input'), seek: async () => true,
+    });
+    // Default view mode applies cleanly on video vs post.
+    view.setSettings({ ...YTCT.settingsDefaults, defaultViewMode: 'timestamps' });
+    view.reset('video:abc12345678');
+    assert.equal(view.getViewMode(), 'timestamps');
+    view.reset('post:UgkxPost123');
+    assert.equal(view.getViewMode(), 'top', 'posts must fall back from timestamps to top');
+
+    view.setSettings({ ...YTCT.settingsDefaults, defaultViewMode: 'top' });
+    view.reset('video:abc12345678');
+    assert.equal(view.getViewMode(), 'top');
+
+    // Initial streaming batch 1 at scrollTop = 0: c1 (likes=50) and c2 (likes=20) visible (0..200), c3 (likes=10) at 200..300, c4 (likes=5) below viewport (300..400).
+    for (const id of ['streamTop', 'topNew', 'c1', 'midNew', 'c2', 'c3', 'c4', 'lowNew']) heightById.set(id, 100);
+    view.load({
+      streaming: true,
+      snapshot: {
+        comments: [
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth (off screen)', likes: '5' },
+        ],
+      },
+    }, { streaming: true, preserveScroll: true, markNewComments: false });
+    assert.equal(list.scrollTop, 0);
+    assert.equal(view.seenIds.has('c1'), true);
+    assert.equal(view.seenIds.has('c2'), true);
+    assert.equal(view.seenIds.has('c3'), true);
+    assert.equal(view.seenIds.has('c4'), false, 'off-screen c4 must not be marked seen yet');
+    assert.equal(view.newCommentIds.size, 0, 'initial batch must not mark anything New');
+
+    // Initial streaming batch 2 inserts streamTop above c1: scroll position stays anchored (no jump),
+    // and NO "New" badges are applied during initial collection.
+    view.load({
+      streaming: true,
+      snapshot: {
+        comments: [
+          { id: 'streamTop', author: 's1', text: 'Streamed top comment', likes: '80' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth (off screen)', likes: '5' },
+        ],
+      },
+    }, { streaming: true, preserveScroll: true, markNewComments: false });
+    assert.equal(list.scrollTop, 100, 'scrollTop must shift by inserted height during initial streaming even from scrollTop=0');
+    assert.equal(view.nodes.get('c1').element.getBoundingClientRect().top, 0, 'anchored comment c1 must stay stationary during streaming');
+    assert.equal(view.newCommentIds.size, 0, 'initial streaming collection must not label comments as New');
+
+    // Reset to a completed snapshot at scrollTop=0 to verify auto-refresh scroll anchoring + New badges.
+    view.reset('video:abc12345678');
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth (off screen)', likes: '5' },
+        ],
+      },
+    });
+    assert.equal(list.scrollTop, 0);
+
+    // Auto-refresh arrives while user is still at scrollTop = 0 reading c1:
+    // topNew (likes=99) sorts ABOVE c1, midNew (likes=30) sorts between c1 & c2, lowNew (likes=1) sorts below c4.
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'topNew', author: 'n1', text: 'New top comment', likes: '99' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'midNew', author: 'n2', text: 'New middle comment', likes: '30' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+          { id: 'lowNew', author: 'n3', text: 'New low comment', likes: '1' },
+        ],
+      },
+    }, { preserveScroll: true, markNewComments: true });
+
+    // c1 was at top=0 before refresh; inserting topNew (height=100) above it must shift scrollTop to 100 so c1 stays at pixel 0!
+    assert.equal(list.scrollTop, 100, 'scrollTop must shift by inserted height even when originally at scrollTop=0');
+    assert.equal(view.nodes.get('c1').element.getBoundingClientRect().top, 0, 'anchored comment c1 must stay stationary');
+    assert.equal(view.newCommentIds.has('topNew'), true);
+    assert.equal(view.newCommentIds.has('midNew'), true);
+    assert.equal(view.newCommentIds.has('lowNew'), false);
+    assert.equal(view.nodes.get('topNew').element.classList.contains('is-new-comment'), true);
+    assert.equal(view.nodes.get('topNew').newBadge?.textContent, 'New');
+    assert.equal(view.seenIds.has('topNew'), false, 'off-screen topNew above viewport must stay marked New until scrolled into view');
+    assert.equal(view.nodes.get('lowNew').newBadge, null);
+    assert.deepEqual(visibleRootIds(view.visible), ['topNew', 'c1', 'midNew', 'c2', 'c3', 'c4', 'lowNew']);
+    view.clearNewCommentState();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+
+  // 4. Wiring checks for sort-matched first-page collection, auto-refresh triggers, and default sort propagation.
+  const bgSrc = fs.readFileSync(new URL('../extension/background.mjs', import.meta.url), 'utf8');
+  const contentSrc = fs.readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
+  const ytSrc = fs.readFileSync(new URL('../extension/youtube.js', import.meta.url), 'utf8');
+  const html = fs.readFileSync(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
+  const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
+  assert.match(bgSrc, /defaultViewMode:/);
+  assert.match(bgSrc, /autoRefreshEnabled:/);
+  assert.match(bgSrc, /autoRefreshMinNew:/);
+  assert.match(bgSrc, /autoRefreshMinutes:/);
+  assert.match(html, /name="defaultViewMode"/);
+  assert.match(html, /name="autoRefreshEnabled"/);
+  assert.match(html, /name="autoRefreshMinNew"/);
+  assert.match(html, /name="autoRefreshMinutes"/);
+  assert.match(panelSrc, /preferredSortForActiveView/);
+  assert.match(panelSrc, /syncPreferredSortToTab/);
+  assert.match(contentSrc, /message\.action === 'set-view-mode'/);
+  assert.match(contentSrc, /preferredSort:\s*resolvedPreferredSort/);
+  assert.match(ytSrc, /preferredSort:\s*options\.preferredSort === 'newest' \? 'newest' : 'top'/);
+  assert.match(ytSrc, /wantFirstPageTop/);
+  assert.match(ytSrc, /wantFirstPageNewest/);
+  assert.match(ytSrc, /skipInitialTopPage/);
+  assert.match(ytSrc, /thenSwitchTo:\s*topOpt/);
+});
+
+test('Scrollbar markers track every New comment, cluster nearby ticks, jump on click, and clear with New badges', () => {
+  // 1. Pure clustering & clamping helper tests.
+  assert.deepEqual(computeNewScrollbarMarkers({ items: [] }), []);
+  const clustered = computeNewScrollbarMarkers({
+    items: [
+      { id: 'c2', author: 'bob', ratio: 0.5 },
+      { id: 'c1', author: 'alice', ratio: 0.0 },
+      { id: 'c1b', author: 'carl', ratio: 0.012 }, // ~3.6px from c1 at 300px height -> merges with c1
+      { id: 'c3', author: 'dave', ratio: 1.0 },
+    ],
+    trackHeight: 300,
+    minGapPx: 5,
+  });
+  assert.equal(clustered.length, 3);
+  assert.equal(clustered[0].commentId, 'c1');
+  assert.equal(clustered[0].count, 2);
+  assert.deepEqual(clustered[0].ids, ['c1', 'c1b']);
+  assert.equal(clustered[0].ratio, 0.008); // clamped off exact 0 edge
+  assert.equal(clustered[1].commentId, 'c2');
+  assert.equal(clustered[1].count, 1);
+  assert.equal(clustered[1].ratio, 0.5);
+  assert.equal(clustered[2].commentId, 'c3');
+  assert.equal(clustered[2].ratio, 0.992); // clamped off exact 1 edge
+
+  // 2. Behavioral CommentsView scrollbar marker rendering, jump-on-click, and badge clearing.
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined;
+  const heightById = new Map();
+  let list;
+  const makeNode = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      parentElement: null,
+      style: { setProperty() {} },
+      dataset: {},
+      textContent: '',
+      title: '',
+      hidden: false,
+      checked: false,
+      disabled: false,
+      scrollTop: 0,
+      clientHeight: 300,
+      scrollHeight: 700,
+      clientWidth: 340,
+      get className() { return [...classes].join(' '); },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : !!f;
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') {
+            if (item.tagName === 'FRAGMENT') this.append(...item.children);
+            else { item.parentElement = this; this.children.push(item); }
+          }
+        }
+      },
+      prepend(...items) {
+        for (const item of [...items].reverse()) {
+          if (item && typeof item === 'object') { item.parentElement = this; this.children.unshift(item); }
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      closest: () => null,
+      querySelector: () => null,
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type) {
+        for (const fn of listeners.get(type) || []) fn({ target: this, preventDefault() {}, stopPropagation() {} });
+      },
+      getBoundingClientRect() {
+        if (this === list) return { top: 0, bottom: 300, left: 0, right: 340, height: 300 };
+        const cid = this.dataset?.commentId;
+        if (cid) {
+          let y = 0;
+          for (const thread of list.children) {
+            const art = thread.children?.[0];
+            const id = art?.dataset?.commentId;
+            const h = heightById.get(id) ?? 100;
+            if (id === cid) return { top: y - list.scrollTop, bottom: y + h - list.scrollTop, left: 0, right: 340, height: h };
+            y += h;
+          }
+        }
+        return { top: 0, bottom: 100, left: 0, right: 340, height: 100 };
+      },
+    };
+    return node;
+  };
+  globalThis.document = {
+    documentElement: makeNode('html'),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createDocumentFragment: () => makeNode('fragment'),
+  };
+  try {
+    list = makeNode('main');
+    const scrollMarkers = makeNode('div');
+    scrollMarkers.hidden = true;
+    const view = new CommentsView({
+      list, scrollMarkers, count: makeNode('span'), follow: makeNode('button'),
+      timestampOnly: makeNode('input'), seek: async () => true,
+    });
+    view.reset('video:markers1234');
+    for (const id of ['topNew', 'c1', 'midNew', 'c2', 'c3', 'c4', 'lowNew']) heightById.set(id, 100);
+
+    // Initial streaming collection + final handoff mark comments "New" without adding scrollbar markers.
+    view.load({
+      streaming: true,
+      snapshot: {
+        comments: [
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+        ],
+      },
+    }, { streaming: true, preserveScroll: true, markNewComments: true });
+    assert.equal(scrollMarkers.hidden, true);
+    assert.equal(scrollMarkers.children.length, 0);
+
+    // Streaming batch 2 inserts streamTop above c1 -> neither New badge nor scrollbar markers during initial collection.
+    heightById.set('streamTop', 100);
+    view.load({
+      streaming: true,
+      snapshot: {
+        comments: [
+          { id: 'streamTop', author: 'initUser', text: 'Arrived during initial stream', likes: '80' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+        ],
+      },
+    }, { streaming: true, preserveScroll: true, markNewComments: true });
+    assert.equal(view.newCommentIds.size, 0, 'initial streaming collection must not add New labels');
+    assert.equal(scrollMarkers.hidden, true, 'initial streaming collection must skip scrollbar markers');
+    assert.equal(scrollMarkers.children.length, 0);
+
+    // Final handoff of initial collection (wasStreaming -> false) also skips New labels and scrollbar markers.
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'streamTop', author: 'initUser', text: 'Arrived during initial stream', likes: '80' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+        ],
+      },
+    }, { streaming: false, preserveScroll: true, markNewComments: true });
+    assert.equal(view.newCommentIds.size, 0, 'finalizing initial collection must not add New labels');
+    assert.equal(scrollMarkers.hidden, true, 'finalizing initial collection must not sprout scrollbar markers');
+    assert.equal(scrollMarkers.children.length, 0);
+
+    // Reset back to a clean completed snapshot to verify auto-refresh scrollbar markers & tooltips.
+    view.reset('video:markers1234');
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+        ],
+      },
+    });
+    assert.equal(scrollMarkers.hidden, true);
+
+    // Auto-refresh inserts topNew above c1 and midNew between c1 & c2 (lowNew below c4 is unread -> unmarked).
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'topNew', author: 'alice', text: 'Top arrival', likes: '99' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'midNew', author: 'bob', text: 'Middle arrival', likes: '30' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+          { id: 'lowNew', author: 'zoe', text: 'Low arrival', likes: '1' },
+        ],
+      },
+    }, { preserveScroll: true, markNewComments: true });
+
+    // Scrollbar rail shows 2 distinct markers with count-only hover labels (no usernames!).
+    assert.equal(scrollMarkers.hidden, false);
+    assert.equal(scrollMarkers.children.length, 2);
+    assert.equal(scrollMarkers.children[0].dataset.commentId, 'topNew');
+    assert.equal(scrollMarkers.children[0].style.top, '7.14%');
+    assert.equal(scrollMarkers.children[0].title, '1 new comment');
+    assert.doesNotMatch(scrollMarkers.children[0].title, /@alice|alice/i);
+    assert.equal(scrollMarkers.children[1].dataset.commentId, 'midNew');
+    assert.equal(scrollMarkers.children[1].style.top, '35.71%');
+    assert.equal(scrollMarkers.children[1].title, '1 new comment');
+
+    // Currently anchored at scrollTop=100 (so topNew at y=0..100 is off-screen above viewport).
+    // Clicking the topNew scrollbar marker jumps directly to topNew (scrollTop = 0)!
+    assert.equal(list.scrollTop, 100);
+    scrollMarkers.children[0].dispatch('click');
+    assert.equal(list.scrollTop, 0, 'clicking a scrollbar marker must scroll directly to that New comment');
+
+    // Clustered refresh markers show "2 new comments" without usernames.
+    heightById.set('topNew2', 4);
+    heightById.set('topNew', 4);
+    list.scrollTop = 100;
+    view.load({
+      snapshot: {
+        comments: [
+          { id: 'topNew2', author: 'charlie', text: 'Adjacent top arrival', likes: '120' },
+          { id: 'topNew', author: 'alice', text: 'Top arrival', likes: '99' },
+          { id: 'c1', author: 'a', text: 'First', likes: '50' },
+          { id: 'midNew', author: 'bob', text: 'Middle arrival', likes: '30' },
+          { id: 'c2', author: 'b', text: 'Second', likes: '20' },
+          { id: 'c3', author: 'c', text: 'Third', likes: '10' },
+          { id: 'c4', author: 'd', text: 'Fourth', likes: '5' },
+          { id: 'lowNew', author: 'zoe', text: 'Low arrival', likes: '1' },
+        ],
+      },
+    }, { preserveScroll: true, markNewComments: true });
+    assert.equal(scrollMarkers.children[0].dataset.count, '2');
+    assert.equal(scrollMarkers.children[0].title, '2 new comments');
+    assert.doesNotMatch(scrollMarkers.children[0].title, /@/);
+
+    // Clearing badges removes their corresponding markers, hiding the rail once all New badges clear.
+    view.clearNewBadge('topNew2');
+    view.clearNewBadge('topNew');
+    assert.equal(scrollMarkers.hidden, false);
+    assert.equal(scrollMarkers.children.length, 1);
+    assert.equal(scrollMarkers.children[0].dataset.commentId, 'midNew');
+
+    view.clearNewBadge('midNew');
+    assert.equal(scrollMarkers.hidden, true);
+    assert.equal(scrollMarkers.children.length, 0);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+
+  // 3. HTML/CSS/JS wiring verification.
+  const html = fs.readFileSync(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../extension/sidepanel.css', import.meta.url), 'utf8');
+  const panelSrc = fs.readFileSync(new URL('../extension/sidepanel.mjs', import.meta.url), 'utf8');
+  assert.match(html, /id="new-scroll-markers"[^>]*class="new-scroll-markers"/);
+  assert.match(css, /\.new-scroll-markers\s*\{[^}]*pointer-events:\s*none;/);
+  assert.match(css, /\.new-scroll-marker\s*\{[^}]*pointer-events:\s*auto;/);
+  assert.match(css, /@media \(prefers-contrast: more\)/);
+  assert.match(panelSrc, /scrollMarkers:\s*byId\('new-scroll-markers'\)/);
 });

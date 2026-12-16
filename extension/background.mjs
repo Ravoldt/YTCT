@@ -110,6 +110,10 @@ function normalizeSettings(raw = {}) {
     stackWindow: bounded(s.stackWindow, 3, 0, 60),
     linkTheater: s.linkTheater === true,
     excludeLiveTheater: s.excludeLiveTheater === true,
+    defaultViewMode: ['top', 'newest', 'timestamps'].includes(s.defaultViewMode) ? s.defaultViewMode : 'top',
+    autoRefreshEnabled: s.autoRefreshEnabled === true,
+    autoRefreshMinNew: bounded(s.autoRefreshMinNew, 5, 0, 10000),
+    autoRefreshMinutes: bounded(s.autoRefreshMinutes, 5, 0, 1440),
     commentSizeLimitMB: YTCT.normalizeCommentSizeLimitMB(s.commentSizeLimitMB),
     largeLimitWarned: s.largeLimitWarned === true,
     oversizedCollectSort: s.oversizedCollectSort === 'newest' ? 'newest' : 'top',
@@ -600,6 +604,7 @@ async function setVisit(tabId, key, pageId = '') {
     autoCollect: settings.autoCollect === true && isMediaSource(key) && !hasSaved,
     linkTheater: settings.linkTheater === true,
     excludeLiveTheater: settings.excludeLiveTheater === true,
+    defaultViewMode: settings.defaultViewMode,
     commentSizeLimitMB: settings.commentSizeLimitMB,
     oversizedCollectSort: settings.oversizedCollectSort,
   };
@@ -809,6 +814,7 @@ async function cacheAction(message, tabId) {
             type: 'ytct-settings',
             linkTheater: saved.linkTheater,
             excludeLiveTheater: saved.excludeLiveTheater,
+            defaultViewMode: saved.defaultViewMode,
             commentSizeLimitMB: saved.commentSizeLimitMB,
             oversizedCollectSort: saved.oversizedCollectSort,
           }).catch(() => {});

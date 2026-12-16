@@ -82,107 +82,112 @@
     <div class="progress-track"><div id="embed-progress-fill" class="progress-fill"></div></div>
   </div>
   <div id="search-diagnostic" class="search-diagnostic" role="status" hidden></div>
-  <main id="comments" aria-label="Comments and replies" tabindex="0"><div id="comments-inner" class="comments-inner"></div></main>
+  <div id="feed-stage" class="feed-stage">
+    <main id="comments" aria-label="Comments and replies" tabindex="0"><div id="comments-inner" class="comments-inner"></div></main>
+    <div id="new-scroll-markers" class="new-scroll-markers" role="region" aria-label="New comment scrollbar markers" hidden></div>
 
-  <section id="filter-drawer" class="filter-drawer" aria-label="Comment filters" hidden>
-    <div class="drawer-head">
-      <strong>Filters</strong>
-      <div class="drawer-head-actions">
-        <button type="button" id="save-preset-btn" class="link-btn">+ Save preset</button>
-        <button type="button" id="clear-filters" class="link-btn">Clear all</button>
-        <button type="button" id="close-filters" class="link-btn">Done</button>
-      </div>
-    </div>
-    <div id="preset-save-row" class="preset-save-row" hidden>
-      <input id="preset-name-input" type="text" maxlength="60" placeholder="Preset name" aria-label="Preset name">
-      <button type="button" id="preset-save-confirm" class="pill primary">Save</button>
-      <button type="button" id="preset-save-cancel" class="pill">Cancel</button>
-    </div>
-    <div id="drawer-presets-section" class="drawer-section" hidden>
-      <span class="drawer-label">Saved presets</span>
-      <div id="drawer-preset-list" class="chip-row"></div>
-    </div>
-    <div class="drawer-section">
-      <div class="chip-row">
-        <button type="button" class="filter-chip" data-filter-toggle="hasLikes" aria-pressed="false">Has likes</button>
-        <button type="button" class="filter-chip" data-filter-toggle="hasReplies" aria-pressed="false">Has replies</button>
-        <button type="button" class="filter-chip" data-filter-toggle="hearted" aria-pressed="false"><span class="heart-dot" aria-hidden="true">♥</span> Creator liked</button>
-        <button type="button" class="filter-chip" data-filter-toggle="byCreator" aria-pressed="false">By creator</button>
-        <button type="button" class="filter-chip" data-filter-toggle="creatorReplied" aria-pressed="false">Creator replied</button>
-        <button type="button" class="filter-chip" data-filter-toggle="mentionsCreator" aria-pressed="false">Mentions creator</button>
-        <button type="button" class="filter-chip" data-filter-toggle="edited" aria-pressed="false">Edited</button>
-      </div>
-    </div>
-    <div class="drawer-section">
-      <div class="filter-grid">
-        <label class="filter-field">
-          <span>Min likes</span>
-          <input id="f-min-likes" type="number" min="0" inputmode="numeric" placeholder="Any">
-        </label>
-        <label class="filter-field">
-          <span>Max likes</span>
-          <input id="f-max-likes" type="number" min="0" inputmode="numeric" placeholder="Any">
-        </label>
-        <label class="filter-field">
-          <span>Min replies</span>
-          <input id="f-min-replies" type="number" min="0" inputmode="numeric" placeholder="Any">
-        </label>
-        <label class="filter-field">
-          <span>Max replies</span>
-          <input id="f-max-replies" type="number" min="0" inputmode="numeric" placeholder="Any">
-        </label>
-        <label class="filter-field filter-field-wide">
-          <span>Author</span>
-          <input id="f-author" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="@handle">
-        </label>
-      </div>
-    </div>
-  </section>
+    <div id="ask-overlay-stack" class="ask-overlay-stack">
+      <section id="filter-drawer" class="filter-drawer" aria-label="Comment filters" hidden>
+        <div class="drawer-head">
+          <strong>Filters</strong>
+          <div class="drawer-head-actions">
+            <button type="button" id="save-preset-btn" class="link-btn">+ Save preset</button>
+            <button type="button" id="clear-filters" class="link-btn">Clear all</button>
+            <button type="button" id="close-filters" class="link-btn">Done</button>
+          </div>
+        </div>
+        <div id="preset-save-row" class="preset-save-row" hidden>
+          <input id="preset-name-input" type="text" maxlength="60" placeholder="Preset name" aria-label="Preset name">
+          <button type="button" id="preset-save-confirm" class="pill primary">Save</button>
+          <button type="button" id="preset-save-cancel" class="pill">Cancel</button>
+        </div>
+        <div id="drawer-presets-section" class="drawer-section" hidden>
+          <span class="drawer-label">Saved presets</span>
+          <div id="drawer-preset-list" class="chip-row"></div>
+        </div>
+        <div class="drawer-section">
+          <div class="chip-row">
+            <button type="button" class="filter-chip" data-filter-toggle="hasLikes" aria-pressed="false">Has likes</button>
+            <button type="button" class="filter-chip" data-filter-toggle="hasReplies" aria-pressed="false">Has replies</button>
+            <button type="button" class="filter-chip" data-filter-toggle="hearted" aria-pressed="false"><span class="heart-dot" aria-hidden="true">♥</span> Creator liked</button>
+            <button type="button" class="filter-chip" data-filter-toggle="byCreator" aria-pressed="false">By creator</button>
+            <button type="button" class="filter-chip" data-filter-toggle="creatorReplied" aria-pressed="false">Creator replied</button>
+            <button type="button" class="filter-chip" data-filter-toggle="mentionsCreator" aria-pressed="false">Mentions creator</button>
+            <button type="button" class="filter-chip" data-filter-toggle="edited" aria-pressed="false">Edited</button>
+          </div>
+        </div>
+        <div class="drawer-section">
+          <div class="filter-grid">
+            <label class="filter-field">
+              <span>Min likes</span>
+              <input id="f-min-likes" type="number" min="0" inputmode="numeric" placeholder="Any">
+            </label>
+            <label class="filter-field">
+              <span>Max likes</span>
+              <input id="f-max-likes" type="number" min="0" inputmode="numeric" placeholder="Any">
+            </label>
+            <label class="filter-field">
+              <span>Min replies</span>
+              <input id="f-min-replies" type="number" min="0" inputmode="numeric" placeholder="Any">
+            </label>
+            <label class="filter-field">
+              <span>Max replies</span>
+              <input id="f-max-replies" type="number" min="0" inputmode="numeric" placeholder="Any">
+            </label>
+            <label class="filter-field filter-field-wide">
+              <span>Author</span>
+              <input id="f-author" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="@handle">
+            </label>
+          </div>
+        </div>
+      </section>
 
-  <section id="ai" class="ask" aria-label="Ask LLM" hidden>
-    <div id="ai-resize" class="ask-resize" role="separator" aria-orientation="horizontal" aria-label="Resize Ask LLM"
-      aria-valuemin="110" tabindex="0" title="Drag to resize"></div>
-    <div class="ask-bar">
-      <h2 id="ai-heading">Ask LLM</h2>
-      <span id="ai-status" role="status">Ready</span>
-      <div class="ask-bar-actions">
-        <button id="ask-history-btn" class="icon ask-history-btn" type="button" title="Past answers &amp; telemetry"
-          aria-label="Past answers and telemetry" aria-expanded="false" aria-controls="ask-history-panel">
-          <span class="svg-icon icon-recents" aria-hidden="true"></span>
-        </button>
-        <button id="clear-chat" class="pill" type="button" title="Start over and leave saved history intact">New chat</button>
-      </div>
-    </div>
-    <div id="telemetry-strip" class="telemetry-strip" hidden>
-      <div id="telemetry-pinned-grid" class="telemetry-pinned-grid"></div>
-      <div id="telemetry-pinned-sources" class="telemetry-pinned-sources" hidden></div>
-    </div>
-    <div id="chat" class="chat" role="log" tabindex="0" aria-label="Chat"></div>
-    <div id="ask-history-panel" class="ask-history-panel" aria-label="Past Ask answers and telemetry" hidden></div>
-    <div id="confirm" class="confirm" hidden>
-      <p id="confirm-description"></p>
-      <button id="confirm-load" class="pill primary" type="button">Accept &amp; send</button>
-      <button id="cancel-load" class="pill" type="button">Cancel</button>
-    </div>
-  </section>
+      <section id="ai" class="ask" aria-label="Ask LLM" hidden>
+        <div id="ai-resize" class="ask-resize" role="separator" aria-orientation="horizontal" aria-label="Resize Ask LLM"
+          aria-valuemin="110" tabindex="0" title="Drag to resize"></div>
+        <div class="ask-bar">
+          <h2 id="ai-heading">Ask LLM</h2>
+          <span id="ai-status" role="status">Ready</span>
+          <div class="ask-bar-actions">
+            <button id="ask-history-btn" class="icon ask-history-btn" type="button" title="Past answers &amp; telemetry"
+              aria-label="Past answers and telemetry" aria-expanded="false" aria-controls="ask-history-panel">
+              <span class="svg-icon icon-recents" aria-hidden="true"></span>
+            </button>
+            <button id="clear-chat" class="pill" type="button" title="Start over and leave saved history intact">New chat</button>
+          </div>
+        </div>
+        <div id="telemetry-strip" class="telemetry-strip" hidden>
+          <div id="telemetry-pinned-grid" class="telemetry-pinned-grid"></div>
+          <div id="telemetry-pinned-sources" class="telemetry-pinned-sources" hidden></div>
+        </div>
+        <div id="chat" class="chat" role="log" tabindex="0" aria-label="Chat"></div>
+        <div id="ask-history-panel" class="ask-history-panel" aria-label="Past Ask answers and telemetry" hidden></div>
+        <div id="confirm" class="confirm" hidden>
+          <p id="confirm-description"></p>
+          <button id="confirm-load" class="pill primary" type="button">Accept &amp; send</button>
+          <button id="cancel-load" class="pill" type="button">Cancel</button>
+        </div>
+      </section>
 
-  <section id="telemetry-drawer" class="telemetry-drawer" aria-label="Model telemetry" hidden>
-    <div class="drawer-head">
-      <div class="drawer-title-group">
-        <strong>Telemetry</strong>
-        <span id="drawer-model-tag" class="drawer-model-tag" hidden></span>
-      </div>
-      <div class="drawer-head-actions">
-        <button type="button" id="unpin-telemetry" class="link-btn">Unpin all</button>
-        <button type="button" id="close-telemetry" class="link-btn">Done</button>
-      </div>
+      <section id="telemetry-drawer" class="telemetry-drawer" aria-label="Model telemetry" hidden>
+        <div class="drawer-head">
+          <div class="drawer-title-group">
+            <strong>Telemetry</strong>
+            <span id="drawer-model-tag" class="drawer-model-tag" hidden></span>
+          </div>
+          <div class="drawer-head-actions">
+            <button type="button" id="unpin-telemetry" class="link-btn">Unpin all</button>
+            <button type="button" id="close-telemetry" class="link-btn">Done</button>
+          </div>
+        </div>
+        <div class="drawer-subrow">
+          <span>Show always above chat</span>
+          <button type="button" id="drawer-tools-badge" class="tool-perm-pill" title="Configure web search &amp; tools in Settings → LLM"></button>
+        </div>
+        <div id="telemetry-list" class="telemetry-list"></div>
+      </section>
     </div>
-    <div class="drawer-subrow">
-      <span>Show always above chat</span>
-      <button type="button" id="drawer-tools-badge" class="tool-perm-pill" title="Configure web search &amp; tools in Settings → LLM"></button>
-    </div>
-    <div id="telemetry-list" class="telemetry-list"></div>
-  </section>
+  </div>
 
   <footer>
     <div class="footer-top">
@@ -257,6 +262,28 @@
         <fieldset>
           <legend>Comments</legend>
           <label>Auto-collect comments after page load <input name="autoCollect" type="checkbox"></label>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-default-view-mode">Default comment sort</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-default-view-mode" popovertarget="tip-default-view-mode" popovertargetaction="show" aria-label="More about default comment sort">i</button>
+              <div id="tip-default-view-mode" class="info-tip-pop" popover="hint" role="tooltip">Sets the default sort or view when opening a video or post. Posts fall back to Top comments if Timestamps is selected.</div>
+            </span>
+            <select id="s-default-view-mode" name="defaultViewMode" class="wide-select">
+              <option value="top">Top comments</option>
+              <option value="newest">Newest first</option>
+              <option value="timestamps">Timestamps</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <span class="setting-label">
+              <label for="s-auto-refresh">Auto-refresh comments</label>
+              <button type="button" class="info-tip-btn" interestfor="tip-auto-refresh" popovertarget="tip-auto-refresh" popovertargetaction="show" aria-label="More about auto-refreshing comments">i</button>
+              <div id="tip-auto-refresh" class="info-tip-pop" popover="hint" role="tooltip">Automatically refreshes comments in the background when either the new-comment count or elapsed time threshold is reached. Set either threshold to 0 to disable that trigger.</div>
+            </span>
+            <input id="s-auto-refresh" name="autoRefreshEnabled" type="checkbox">
+          </div>
+          <label>Auto-refresh after new comments (0 = off) <input name="autoRefreshMinNew" type="number" min="0" max="10000" required></label>
+          <label>Auto-refresh every (minutes, 0 = off) <input name="autoRefreshMinutes" type="number" min="0" max="1440" required></label>
           <div class="setting-row">
             <span class="setting-label">
               <label for="s-link-theater">Link side panel with theater mode (T)</label>

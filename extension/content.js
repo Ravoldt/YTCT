@@ -24,6 +24,8 @@
   let media = null;
   let commentSizeLimitMB = DEFAULT_COMMENT_LIMIT_MB;
   let oversizedCollectSort = 'top';
+  let defaultViewMode = 'top';
+  let panelViewMode = '';
 
   async function worker(message) {
     const reply = await chrome.runtime.sendMessage(message);
@@ -437,6 +439,7 @@
         excludeLiveTheater = binding?.excludeLiveTheater === true;
         if (binding?.commentSizeLimitMB) commentSizeLimitMB = normalizeCommentSizeLimitMB(binding.commentSizeLimitMB);
         if (binding?.oversizedCollectSort) oversizedCollectSort = binding.oversizedCollectSort === 'newest' ? 'newest' : 'top';
+        if (binding?.defaultViewMode) defaultViewMode = ['top', 'newest', 'timestamps'].includes(binding.defaultViewMode) ? binding.defaultViewMode : 'top';
         if (current.key.startsWith('video:') && !current.videoType) {
           page('video-type', current).then((info) => {
             if (source === current && info && typeof info === 'object') {
@@ -490,7 +493,7 @@
     }, delayMs);
   }
 
-  function collect(current, { background = false, fresh = false, refresh = false, knownIds = null, knownAllIds = null, knownReplyCounts = null, baselineCount = 0 } = {}) {
+  function collect(current, { background = false, fresh = false, refresh = false, preferredSort = '', knownIds = null, knownAllIds = null, knownReplyCounts = null, baselineCount = 0 } = {}) {
     if (current.job) return current.job;
     if (!background) {
       current.stopped = false;
@@ -506,8 +509,12 @@
       current.progress = { running: true, ratio: 0, phase: 'top' };
       refreshDownloads();
       sendAll(stateForPanel());
+      const resolvedPreferredSort = preferredSort === 'newest' || preferredSort === 'top'
+        ? preferredSort
+        : ((panelViewMode || defaultViewMode) === 'newest' ? 'newest' : 'top');
       const { result, incremental, transferId, meta } = await page('collect', current, {
-        background, fresh, refresh, knownIds, knownAllIds, knownReplyCounts, baselineCount,
+        background, fresh, refresh, preferredSort: resolvedPreferredSort,
+        knownIds, knownAllIds, knownReplyCounts, baselineCount,
         commentSizeLimitMB, oversizedCollectSort,
       });
       const transfer = transferId ? pendingTransfers.get(transferId) : null;
@@ -1436,6 +1443,9 @@
     if (typeof message.oversizedCollectSort === 'string') {
       oversizedCollectSort = message.oversizedCollectSort === 'newest' ? 'newest' : 'top';
     }
+    if (typeof message.defaultViewMode === 'string') {
+      defaultViewMode = ['top', 'newest', 'timestamps'].includes(message.defaultViewMode) ? message.defaultViewMode : 'top';
+    }
   });
 
   window.addEventListener('keydown', (event) => {
@@ -1511,6 +1521,7 @@
       bindVideo();
       refreshOpener();
       if (!panels.size) {
+        panelViewMode = '';
         restoreTheater();
         clearInterval(mediaTimer);
         mediaTimer = null;
@@ -1548,11 +1559,16 @@
         if (message.action === 'prioritize-replies') {
           return page('prioritize-replies', current, { commentId: String(message.commentId || '') });
         }
+        if (message.action === 'set-view-mode') {
+          panelViewMode = ['top', 'newest', 'timestamps'].includes(message.viewMode) ? message.viewMode : 'top';
+          return true;
+        }
         if (message.action === 'check-count') return page('check-count', current);
         if (message.action === 'collect') {
           return collect(current, {
             fresh: !!message.fresh,
             refresh: !!message.refresh,
+            preferredSort: message.preferredSort === 'newest' ? 'newest' : (message.preferredSort === 'top' ? 'top' : ''),
             knownIds: Array.isArray(message.knownIds) ? message.knownIds : null,
             knownAllIds: Array.isArray(message.knownAllIds) ? message.knownAllIds : null,
             knownReplyCounts: message.knownReplyCounts && typeof message.knownReplyCounts === 'object' ? message.knownReplyCounts : null,

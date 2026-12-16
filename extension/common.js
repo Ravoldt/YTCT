@@ -40,6 +40,7 @@ globalThis.YTCT = (() => {
     saveChatHistory: false, chatHistoryDays: 0,
     cacheDays: 7, cacheMB: 100, unusedCacheHours: 24, highlightBefore: 3, highlightAfter: 3, replyBatch: 10,
     fontScale: 100, stackComments: true, stackWindow: 3, linkTheater: false, excludeLiveTheater: false,
+    defaultViewMode: 'top', autoRefreshEnabled: false, autoRefreshMinNew: 5, autoRefreshMinutes: 5,
     commentSizeLimitMB: DEFAULT_COMMENT_LIMIT_MB, largeLimitWarned: false, oversizedCollectSort: 'top',
     autoScrollEnabled: false, autoScrollWpm: 200, autoScrollDurationMs: 500,
     defaultSearchMode: 'fuzzy', semanticSearchEnabled: false, semanticModel: 'arctic-xs', semanticDevice: 'auto',

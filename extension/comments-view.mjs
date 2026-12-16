@@ -432,9 +432,98 @@ function exceedsClampLines(node) {
   return node.scrollHeight > lineHeight * 4 + 2;
 }
 
+export function visibleRootIds(visible = []) {
+  const ids = [];
+  for (const item of visible || []) {
+    const id = item?.kind === 'stack' ? item.threads?.[0]?.root?.id : item?.thread?.root?.id;
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+// Classifies which newly added root comments should carry a "New" badge:
+// - Never marks on initial render (no previous comments or nothing seen yet).
+// - Marks comments inserted strictly between already-viewed comments (works for both
+//   top-down AND bottom-up reading).
+// - Marks comments inserted at the top above an already-viewed top comment when reading
+//   top-down (i.e., there are no unread existing comments above the first seen comment).
+// - Never marks comments sorted below the last seen comment (unread ahead of scroll).
+export function classifyNewCommentMarks({ visibleIds = [], prevIds = new Set(), seenIds = new Set(), existingNewIds = new Set() } = {}) {
+  const marked = new Set();
+  if (!Array.isArray(visibleIds) || !visibleIds.length) return marked;
+  const prev = prevIds instanceof Set ? prevIds : new Set(prevIds || []);
+  const seen = seenIds instanceof Set ? seenIds : new Set(seenIds || []);
+  const existingNew = existingNewIds instanceof Set ? existingNewIds : new Set(existingNewIds || []);
+  if (!prev.size || !seen.size) return marked;
+  let minSeenIdx = -1;
+  let maxSeenIdx = -1;
+  for (let i = 0; i < visibleIds.length; i++) {
+    if (seen.has(visibleIds[i])) {
+      if (minSeenIdx === -1) minSeenIdx = i;
+      maxSeenIdx = i;
+    }
+  }
+  if (minSeenIdx === -1) return marked;
+  let hasOldUnseenBeforeMin = false;
+  for (let i = 0; i < minSeenIdx; i++) {
+    const id = visibleIds[i];
+    if (prev.has(id) && !seen.has(id) && !existingNew.has(id)) {
+      hasOldUnseenBeforeMin = true;
+      break;
+    }
+  }
+  for (let i = 0; i < visibleIds.length; i++) {
+    const id = visibleIds[i];
+    if (prev.has(id) || seen.has(id)) continue;
+    const betweenSeen = i > minSeenIdx && i < maxSeenIdx;
+    const insertedAboveSeenTop = i < minSeenIdx && !hasOldUnseenBeforeMin;
+    if (betweenSeen || insertedAboveSeenTop) marked.add(id);
+  }
+  return marked;
+}
+
+// Computes clustered scrollbar marker positions (ratio 0..1) for every visible
+// comment marked "New", merging adjacent ticks within `minGapPx` into a single
+// clickable cluster marker.
+export function computeNewScrollbarMarkers({
+  items = [],
+  trackHeight = 300,
+  minGapPx = 5,
+} = {}) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const height = Math.max(40, Number(trackHeight) || 300);
+  const gap = Math.max(0, Number(minGapPx) || 0);
+  const sorted = items
+    .filter((item) => item && item.id && Number.isFinite(item.ratio))
+    .map((item) => ({
+      id: item.id,
+      ratio: Math.min(0.992, Math.max(0.008, Number(item.ratio))),
+    }))
+    .sort((a, b) => a.ratio - b.ratio);
+  if (!sorted.length) return [];
+  const clusters = [];
+  for (const entry of sorted) {
+    const posPx = entry.ratio * height;
+    const prev = clusters[clusters.length - 1];
+    if (prev && Math.abs(posPx - prev._anchorPx) < gap) {
+      prev.ids.push(entry.id);
+      prev.count++;
+    } else {
+      clusters.push({
+        commentId: entry.id,
+        ids: [entry.id],
+        count: 1,
+        ratio: entry.ratio,
+        _anchorPx: posPx,
+      });
+    }
+  }
+  return clusters.map(({ _anchorPx, ...rest }) => rest);
+}
+
 export class CommentsView {
-  constructor({ list, inner = null, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null, onFollowChange = null, onReadMoreToggle = null }) {
-    Object.assign(this, { list, inner: inner || list, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies, onFollowChange, onReadMoreToggle });
+  constructor({ list, inner = null, scrollMarkers = null, count, follow, timestampOnly, playhead = null, seek, onFilterChange = null, onRequestReplies = null, onFollowChange = null, onReadMoreToggle = null, getBottomObstruction = null }) {
+    Object.assign(this, { list, inner: inner || list, scrollMarkers, count, follow, timestampOnly, playhead, seek, onFilterChange, onRequestReplies, onFollowChange, onReadMoreToggle, getBottomObstruction });
     this.settings = YTCT.settingsDefaults;
     this.lastWidth = 0;
     this.resizeFrame = 0;
@@ -468,9 +557,11 @@ export class CommentsView {
         this.autoLoadFrame = requestAnimationFrame(() => {
           this.autoLoadFrame = 0;
           this.checkAutoLoad();
+          this.markVisibleAsSeen();
         });
       } else {
         this.checkAutoLoad();
+        this.markVisibleAsSeen();
       }
     };
     this.list.addEventListener('scroll', onScroll, { passive: true });
@@ -504,8 +595,13 @@ export class CommentsView {
     }
     this.inner.append(fragment);
     this.updateMarks();
+    this.markVisibleAsSeen();
+    this.updateNewScrollbarMarkers();
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
+      requestAnimationFrame(() => {
+        if (this.nodes?.size) this.syncReadMore();
+        this.updateNewScrollbarMarkers();
+      });
     }
     return true;
   }
@@ -528,8 +624,13 @@ export class CommentsView {
     const addedHeight = this.list.scrollHeight - prevHeight;
     if (addedHeight > 0) this.list.scrollTop = prevTop + addedHeight;
     this.expectedScrollTop = this.list.scrollTop;
+    this.markVisibleAsSeen();
+    this.updateNewScrollbarMarkers();
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
+      requestAnimationFrame(() => {
+        if (this.nodes?.size) this.syncReadMore();
+        this.updateNewScrollbarMarkers();
+      });
     }
     return true;
   }
@@ -561,16 +662,19 @@ export class CommentsView {
   watchResize() {
     const schedule = () => {
       const width = this.list.clientWidth;
-      if (!width || width === this.lastWidth) return;
-      this.lastWidth = width;
+      const widthChanged = !!width && width !== this.lastWidth;
+      if (widthChanged) this.lastWidth = width;
+      if (!widthChanged && !this.scrollMarkerIds?.size) return;
       if (typeof requestAnimationFrame === 'function') {
         if (this.resizeFrame) cancelAnimationFrame(this.resizeFrame);
         this.resizeFrame = requestAnimationFrame(() => {
           this.resizeFrame = 0;
-          if (this.nodes?.size) this.syncReadMore();
+          if (widthChanged && this.nodes?.size) this.syncReadMore();
+          this.updateNewScrollbarMarkers();
         });
-      } else if (this.nodes?.size) {
-        this.syncReadMore();
+      } else {
+        if (widthChanged && this.nodes?.size) this.syncReadMore();
+        this.updateNewScrollbarMarkers();
       }
     };
     if (typeof ResizeObserver === 'function') {
@@ -597,12 +701,19 @@ export class CommentsView {
     }, { passive: true });
   }
 
+  getVisibleBottom(listRect = this.list.getBoundingClientRect()) {
+    const raw = typeof this.getBottomObstruction === 'function' ? Number(this.getBottomObstruction()) || 0 : 0;
+    const clamped = Math.max(0, Math.min(raw, Math.max(0, listRect.height - 48)));
+    return listRect.bottom - clamped;
+  }
+
   isVisibleInList(id) {
     const row = this.nodes.get(id);
     if (!row) return false;
     const listRect = this.list.getBoundingClientRect();
+    const visibleBottom = this.getVisibleBottom(listRect);
     const itemRect = row.element.getBoundingClientRect();
-    return itemRect.bottom > listRect.top && itemRect.top < listRect.bottom;
+    return itemRect.bottom > listRect.top && itemRect.top < visibleBottom;
   }
 
   updatePlayhead() {
@@ -620,6 +731,8 @@ export class CommentsView {
     if (!element) return;
     const target = element.closest?.('.thread.stack-collapsed') || element;
     const listRect = this.list.getBoundingClientRect();
+    const visibleBottom = this.getVisibleBottom(listRect);
+    const visibleHeight = Math.max(48, visibleBottom - listRect.top);
     const itemRect = target.getBoundingClientRect();
     const margin = 8;
     let next = this.list.scrollTop;
@@ -631,12 +744,12 @@ export class CommentsView {
       }
       const nextRect = nextEl?.getBoundingClientRect();
       const nextHeight = nextRect && nextRect.height > 0 ? nextRect.height : 84;
-      const maxReserve = Math.max(72, Math.floor(listRect.height * 0.48));
+      const maxReserve = Math.max(72, Math.floor(visibleHeight * 0.48));
       const reserveBottom = Math.min(Math.max(72, nextHeight + 10), maxReserve);
       if (itemRect.top < listRect.top + margin) {
         next += itemRect.top - listRect.top - margin;
-      } else if (itemRect.bottom > listRect.bottom - reserveBottom) {
-        const deltaBottom = itemRect.bottom - (listRect.bottom - reserveBottom);
+      } else if (itemRect.bottom > visibleBottom - reserveBottom) {
+        const deltaBottom = itemRect.bottom - (visibleBottom - reserveBottom);
         const maxDelta = Math.max(0, itemRect.top - (listRect.top + margin));
         next += Math.min(deltaBottom, maxDelta);
       } else {
@@ -644,10 +757,10 @@ export class CommentsView {
       }
     } else if (itemRect.top < listRect.top + margin) {
       next += itemRect.top - listRect.top - margin;
-    } else if (itemRect.bottom > listRect.bottom - margin) {
-      next += itemRect.height > listRect.height - margin * 2
+    } else if (itemRect.bottom > visibleBottom - margin) {
+      next += itemRect.height > visibleHeight - margin * 2
         ? itemRect.top - listRect.top - margin
-        : itemRect.bottom - listRect.bottom + margin;
+        : itemRect.bottom - visibleBottom + margin;
     } else {
       return;
     }
@@ -663,6 +776,39 @@ export class CommentsView {
     this.holdScroll(500);
     this.list.scrollTop = clamped;
     this.expectedScrollTop = this.list.scrollTop;
+  }
+
+  // Scrolls just enough downward so an expanded comment ("Read more") or opened reply thread
+  // sits cleanly inside the unobstructed viewport, without pushing `anchorTopEl`'s top edge
+  // past the top of `#comments` when the expanded content is taller than the viewport.
+  revealElementInView(element, { anchorTopEl = element, smooth = true, durationMs = 280 } = {}) {
+    if (!element || !this.list) return false;
+    const listRect = this.list.getBoundingClientRect();
+    const visibleBottom = this.getVisibleBottom(listRect);
+    const margin = 8;
+    const targetRect = element.getBoundingClientRect();
+    const anchorRect = (anchorTopEl || element).getBoundingClientRect();
+    if (!targetRect || targetRect.height <= 0) return false;
+    const overflowBottom = targetRect.bottom - (visibleBottom - margin);
+    if (overflowBottom <= 1) return false;
+    const maxPushUp = Math.max(0, anchorRect.top - (listRect.top + margin));
+    const delta = Math.min(overflowBottom, maxPushUp);
+    if (delta < 1) return false;
+    const maxScroll = Math.max(0, this.list.scrollHeight - this.list.clientHeight);
+    const clamped = Math.max(0, Math.min(maxScroll, this.list.scrollTop + delta));
+    if (Math.abs(clamped - this.list.scrollTop) < 1) return false;
+    const reducedMotion = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (smooth && !reducedMotion && typeof requestAnimationFrame === 'function') {
+      this.animateScrollTopTo(clamped, durationMs);
+      return true;
+    }
+    this.cancelAutoScrollAnimation();
+    this.holdScroll(500);
+    this.list.scrollTop = clamped;
+    this.expectedScrollTop = this.list.scrollTop;
+    return true;
   }
 
   // Smoothly eases scrollTop via requestAnimationFrame using cubic-bezier(0.40, 0.00, 0.20, 1.00)
@@ -743,8 +889,9 @@ export class CommentsView {
     let clipBottom = textRect.bottom + 1;
     if (viewportClip) {
       const listRect = this.list.getBoundingClientRect();
+      const visibleBottom = this.getVisibleBottom(listRect);
       clipTop = Math.max(textRect.top - 1, listRect.top - 1);
-      clipBottom = Math.min(clipBottom, listRect.bottom + 1);
+      clipBottom = Math.min(clipBottom, visibleBottom + 1);
     }
     const measured = countVisibleWordsInElement(row.text, {
       clipTop,
@@ -822,10 +969,14 @@ export class CommentsView {
     this.cancelAutoScrollAnimation();
     this.clearHighlight();
     this.clearFocused();
+    this.clearNewCommentState();
+    const defaultMode = this.settings?.defaultViewMode;
+    const wantTs = defaultMode === 'timestamps' && !!key && key.startsWith('video:');
+    const defaultFeedSort = defaultMode === 'newest' ? 'newest' : 'top';
     Object.assign(this, {
       key, records: [], byId: new Map(), threads: [], owners: new Map(), visible: [], timeline: [], syncTimeline: [],
       query: '', searchMode: this.settings?.defaultSearchMode === 'exact' ? 'exact' : (this.settings?.defaultSearchMode === 'semantic' && this.settings?.semanticSearchEnabled ? 'semantic' : 'fuzzy'), isRegex: false,
-      filters: defaultFilters(), sort: 'likes', sortPinned: false, feedSort: 'top', regexHitIds: null, semanticScores: null,
+      filters: defaultFilters(), sort: 'likes', sortPinned: false, feedSort: defaultFeedSort, regexHitIds: null, semanticScores: null,
       matchInfo: new Map(), datasetStats: null, lastDiagnosis: null, highlightRegex: null, highlightKey: '',
       media: null, active: new Map(), lastHighlightedId: null, focused: null, focusedTimer: null, jumpReply: null,
       first: 0, last: PAGE_SIZE, entry: null, scrollGuard: 0, expectedScrollTop: null,
@@ -838,10 +989,15 @@ export class CommentsView {
     this.fullThreads = new Set();
     this.completedReplyParents = new Set();
     this.loadingReplyParents = new Set();
+    this.pendingRevealReplyParent = null;
     this.modeScrollState = new Map();
+    this.seenIds = new Set();
+    this.newCommentIds = new Set();
+    this.scrollMarkerIds = new Set();
+    this.newClearTimers = new Map();
     this.nodes = new Map();
-    this.timestampOnly.checked = false;
-    this.setFollow(false);
+    this.timestampOnly.checked = wantTs;
+    this.setFollow(wantTs);
     this.updatePlayhead();
     this.follow.disabled = true;
     this.setScale(this.settings.fontScale);
@@ -852,6 +1008,160 @@ export class CommentsView {
       effectiveSort: 'likes', feedSort: this.feedSort, viewMode: this.getViewMode(),
       hasQuery: false, hasFilters: false, stats: null,
     });
+  }
+
+  clearNewCommentState() {
+    if (this.newClearTimers) {
+      for (const timer of this.newClearTimers.values()) clearTimeout(timer);
+      this.newClearTimers.clear();
+    }
+    this.seenIds?.clear?.();
+    this.newCommentIds?.clear?.();
+    this.scrollMarkerIds?.clear?.();
+    this.updateNewScrollbarMarkers();
+  }
+
+  clearNewBadge(id) {
+    if (!id) return;
+    const timer = this.newClearTimers?.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.newClearTimers.delete(id);
+    }
+    this.newCommentIds?.delete(id);
+    this.scrollMarkerIds?.delete(id);
+    this.seenIds?.add(id);
+    const row = this.nodes?.get(id);
+    if (row) {
+      row.element?.classList?.remove('is-new-comment');
+      if (row.newBadge) {
+        row.newBadge.remove?.();
+        row.newBadge = null;
+      }
+    }
+    this.updateNewScrollbarMarkers();
+  }
+
+  jumpToNewComment(id) {
+    if (!id || !this.visible?.length) return false;
+    const threadsOf = (item) => (item.kind === 'stack' ? item.threads : [item.thread]);
+    const root = this.owners.get(id) || id;
+    const index = this.visible.findIndex((item) => threadsOf(item).some((t) => t.root.id === root));
+    if (index < 0) return false;
+    this.setFollow(false);
+    if (index < this.first || index >= this.last) {
+      this.first = Math.max(0, index - 8);
+      this.last = Math.min(this.visible.length, Math.max(this.first + PAGE_SIZE, index + 4));
+      this.render(false);
+    }
+    const el = this.nodes.get(id)?.element;
+    if (!el) return false;
+    this.scrollTo(el, { lookAhead: false });
+    this.markVisibleAsSeen();
+    this.updateNewScrollbarMarkers();
+    return true;
+  }
+
+  updateNewScrollbarMarkers() {
+    const rail = this.scrollMarkers;
+    if (!rail) return;
+    if (!this.entry || !this.visible?.length || !this.scrollMarkerIds?.size) {
+      rail.replaceChildren();
+      rail.hidden = true;
+      return;
+    }
+    const listRect = this.list.getBoundingClientRect();
+    const clientHeight = Number(this.list.clientHeight) || listRect?.height || 0;
+    const scrollHeight = Number(this.list.scrollHeight) || 0;
+    const isScrollable = scrollHeight > clientHeight + 2 || this.first > 0 || this.last < this.visible.length;
+    if (!isScrollable) {
+      rail.replaceChildren();
+      rail.hidden = true;
+      return;
+    }
+    const total = this.visible.length;
+    const first = Math.max(0, Number(this.first) || 0);
+    const last = Math.max(first, Math.min(total, Number(this.last) || total));
+    const hasDomGeometry = listRect && listRect.height > 0 && scrollHeight > 0;
+    const rawItems = [];
+    for (let i = 0; i < total; i++) {
+      const item = this.visible[i];
+      const root = item?.kind === 'stack' ? item.threads?.[0]?.root : item?.thread?.root;
+      if (!root?.id || !this.scrollMarkerIds.has(root.id) || !this.newCommentIds?.has(root.id)) continue;
+      let ratio;
+      const row = this.nodes?.get(root.id);
+      if (hasDomGeometry && row?.element) {
+        const elRect = row.element.getBoundingClientRect();
+        if (elRect && elRect.height > 0) {
+          const contentCenterY = (Number(this.list.scrollTop) || 0) + (elRect.top - listRect.top) + elRect.height / 2;
+          ratio = contentCenterY / scrollHeight;
+        }
+      }
+      if (!Number.isFinite(ratio)) {
+        if (i < first) {
+          ratio = 0.008 + (i / Math.max(1, first)) * 0.012;
+        } else if (i >= last) {
+          ratio = 0.98 + ((i - last) / Math.max(1, total - last)) * 0.012;
+        } else {
+          ratio = (i - first + 0.5) / Math.max(1, last - first);
+        }
+      }
+      rawItems.push({ id: root.id, ratio });
+    }
+    const markers = computeNewScrollbarMarkers({
+      items: rawItems,
+      trackHeight: clientHeight || 300,
+      minGapPx: 5,
+    });
+    if (!markers.length) {
+      rail.replaceChildren();
+      rail.hidden = true;
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const marker of markers) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = marker.count > 1 ? 'new-scroll-marker is-cluster' : 'new-scroll-marker';
+      btn.dataset.commentId = marker.commentId;
+      btn.dataset.count = String(marker.count);
+      btn.style.top = (marker.ratio * 100).toFixed(2) + '%';
+      const label = marker.count === 1
+        ? '1 new comment'
+        : marker.count.toLocaleString() + ' new comments';
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.jumpToNewComment(marker.commentId);
+      });
+      fragment.append(btn);
+    }
+    rail.replaceChildren(fragment);
+    rail.hidden = false;
+  }
+
+  markVisibleAsSeen({ scheduleNewClear = true } = {}) {
+    if (!this.list || !this.nodes?.size) return;
+    const listRect = this.list.getBoundingClientRect();
+    if (!listRect || listRect.height <= 0) return;
+    const visibleBottom = this.getVisibleBottom(listRect);
+    for (const [id, row] of this.nodes.entries()) {
+      if (row.record?.parent) continue;
+      const rect = row.element.getBoundingClientRect();
+      if (!rect || rect.height <= 0) continue;
+      if (rect.bottom > listRect.top + 8 && rect.top < visibleBottom - 8) {
+        if (this.newCommentIds?.has(id)) {
+          if (scheduleNewClear && !this.newClearTimers.has(id)) {
+            const timer = setTimeout(() => this.clearNewBadge(id), 3500);
+            this.newClearTimers.set(id, timer);
+          }
+        } else {
+          this.seenIds?.add(id);
+        }
+      }
+    }
   }
 
   attachAvatarImage(avatarEl, avatarUrl) {
@@ -893,20 +1203,25 @@ export class CommentsView {
     }
   }
 
-  load(entry, { streaming = false, completedReplyParents = null, preserveScroll = false, loadAvatars = null } = {}) {
+  load(entry, { streaming = false, completedReplyParents = null, preserveScroll = false, markNewComments = false, markScrollbarMarkers = null, loadAvatars = null } = {}) {
     if (!streaming && !this.isStreaming && this.entry === entry) return;
     const hadEntry = !!this.entry && this.records.length > 0;
     const wasStreaming = this.isStreaming;
     const prevExportedAt = this.entry?.snapshot?.exportedAt || '';
     const nextExportedAt = entry?.snapshot?.exportedAt || '';
     const keepPosition = hadEntry && (preserveScroll || streaming || wasStreaming);
+    const prevVisibleIds = keepPosition ? new Set(visibleRootIds(this.visible)) : null;
     let anchorId = null;
     let anchorBeforeTop = null;
-    if (keepPosition && preserveScroll && this.list.scrollTop > 24) {
+    if (keepPosition) {
+      // Snapshot currently visible comments as seen before merging new arrivals.
+      this.markVisibleAsSeen({ scheduleNewClear: false });
       const listRect = this.list.getBoundingClientRect();
+      const visibleBottom = this.getVisibleBottom(listRect);
       for (const [id, row] of this.nodes.entries()) {
+        if (row.record?.parent) continue;
         const rect = row.element.getBoundingClientRect();
-        if (rect.bottom > listRect.top + 4 && rect.top < listRect.bottom) {
+        if (rect && rect.height > 0 && rect.bottom > listRect.top + 4 && rect.top < visibleBottom) {
           anchorId = id;
           anchorBeforeTop = rect.top;
           break;
@@ -966,8 +1281,20 @@ export class CommentsView {
     );
     if (this.timestampOnly.checked) this.follow.disabled = !this.timeline.length;
     if (!this.timeline.length) this.setFollow(false);
-    this.filter({ preserveScroll: keepPosition });
-    if (anchorId && anchorBeforeTop !== null) {
+    const hasAnchor = !!(anchorId && anchorBeforeTop !== null);
+    const shouldMarkNew = keepPosition && markNewComments && !streaming && !wasStreaming;
+    const shouldMarkScrollbar = markScrollbarMarkers !== null
+      ? !!markScrollbarMarkers
+      : shouldMarkNew;
+    this.filter({
+      preserveScroll: keepPosition,
+      anchorId,
+      markNewComments: shouldMarkNew,
+      markScrollbarMarkers: shouldMarkScrollbar,
+      prevVisibleIds,
+      skipSeenMark: hasAnchor,
+    });
+    if (hasAnchor) {
       const afterEl = this.nodes.get(anchorId)?.element;
       if (afterEl) {
         const delta = afterEl.getBoundingClientRect().top - anchorBeforeTop;
@@ -976,6 +1303,19 @@ export class CommentsView {
           this.list.scrollTop = Math.max(0, this.list.scrollTop + delta);
           this.expectedScrollTop = this.list.scrollTop;
         }
+      }
+      this.markVisibleAsSeen();
+      this.updateNewScrollbarMarkers();
+    }
+    if (this.pendingRevealReplyParent) {
+      const pid = this.pendingRevealReplyParent;
+      const parentEl = this.nodes.get(pid)?.element;
+      const threadEl = parentEl?.closest?.('.thread') || null;
+      if (threadEl && threadEl.querySelector?.('.reply-list')) {
+        this.pendingRevealReplyParent = null;
+        this.revealElementInView(threadEl, { anchorTopEl: parentEl || threadEl, smooth: true });
+      } else if (!this.isStreaming || this.completedReplyParents.has(pid)) {
+        this.pendingRevealReplyParent = null;
       }
     }
   }
@@ -1084,6 +1424,7 @@ export class CommentsView {
     const scale = Math.min(160, Math.max(70, Number(percent) || 100)) / 100;
     document.documentElement.style.setProperty('--ui-scale', String(scale));
     if (this.nodes?.size) this.syncReadMore();
+    this.updateNewScrollbarMarkers();
   }
 
   setFollow(enabled) {
@@ -1135,7 +1476,7 @@ export class CommentsView {
     this.lastHighlightedId = null;
   }
 
-  filter({ preserveScroll = false, restoreState = null } = {}) {
+  filter({ preserveScroll = false, restoreState = null, anchorId = null, markNewComments = false, markScrollbarMarkers = false, prevVisibleIds = null, skipSeenMark = false } = {}) {
     if (!preserveScroll) {
       this.cancelAutoScrollAnimation();
       this.clearHighlight();
@@ -1326,13 +1667,43 @@ export class CommentsView {
     }
     this.syncTimeline = timelineFor(syncRecords);
 
+    if (markNewComments && prevVisibleIds?.size) {
+      const nextVisibleIds = visibleRootIds(this.visible);
+      const newlyMarked = classifyNewCommentMarks({
+        visibleIds: nextVisibleIds,
+        prevIds: prevVisibleIds,
+        seenIds: this.seenIds,
+        existingNewIds: this.newCommentIds,
+      });
+      for (const id of newlyMarked) {
+        this.newCommentIds.add(id);
+        if (markScrollbarMarkers) this.scrollMarkerIds.add(id);
+      }
+    }
+
     const count = (!q && !timestamped && !hasFilters) ? this.records.length : matchedRecords;
     this.count.textContent = this.entry ? count.toLocaleString() : '';
     const canRestore = !preserveScroll && !!restoreState && !q && !hasFilters;
     if (preserveScroll) {
       this.first = Math.max(0, Math.min(this.first, Math.max(0, this.visible.length - PAGE_SIZE)));
       this.last = Math.min(this.visible.length, Math.max(this.last, this.first + PAGE_SIZE));
-      this.render(true);
+      if (anchorId) {
+        const threadsOf = (item) => (item.kind === 'stack' ? item.threads : [item.thread]);
+        const anchorRoot = this.owners.get(anchorId) || anchorId;
+        const anchorIdx = this.visible.findIndex((item) => threadsOf(item).some((t) => t.root.id === anchorRoot));
+        if (anchorIdx >= 0) {
+          if (anchorIdx < this.first) {
+            this.first = Math.max(0, anchorIdx - 4);
+            this.last = Math.min(this.visible.length, Math.max(this.last, this.first + PAGE_SIZE));
+          } else if (anchorIdx >= this.last) {
+            this.last = Math.min(this.visible.length, anchorIdx + PAGE_SIZE);
+            if (this.last - this.first > PAGE_SIZE * 4 && anchorIdx > PAGE_SIZE) {
+              this.first = Math.max(0, anchorIdx - Math.floor(PAGE_SIZE / 2));
+            }
+          }
+        }
+      }
+      this.render(true, { skipSeenMark });
     } else if (canRestore) {
       const savedFirst = Math.max(0, Number(restoreState.first) || 0);
       const savedLast = Math.max(PAGE_SIZE, Number(restoreState.last) || PAGE_SIZE);
@@ -1516,13 +1887,17 @@ export class CommentsView {
     this.inner.replaceChildren(label);
   }
 
-  render(preserve = true) {
+  render(preserve = true, { skipSeenMark = false } = {}) {
     const top = this.list.scrollTop;
     const fragment = document.createDocumentFragment();
     this.nodes.clear();
-    if (!this.entry) return;
+    if (!this.entry) {
+      this.updateNewScrollbarMarkers();
+      return;
+    }
     if (!this.visible.length) {
       this.showEmpty(this.query ? 'No comments match this search.' : this.timestampOnly.checked ? 'No comments mention a timestamp.' : 'This export contains no comment records.');
+      this.updateNewScrollbarMarkers();
       return;
     }
     for (const item of this.visible.slice(this.first, this.last)) {
@@ -1538,8 +1913,13 @@ export class CommentsView {
       && this.list.scrollHeight <= this.list.clientHeight + 200) {
       this.loadMoreBottom();
     }
+    if (!skipSeenMark) this.markVisibleAsSeen();
+    this.updateNewScrollbarMarkers();
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { if (this.nodes?.size) this.syncReadMore(); });
+      requestAnimationFrame(() => {
+        if (this.nodes?.size) this.syncReadMore();
+        this.updateNewScrollbarMarkers();
+      });
     }
   }
 
@@ -1621,13 +2001,16 @@ export class CommentsView {
       const toggle = button(label, 'text-button', () => {
         if (count === 0 && expectedReplies > 0 && this.isStreaming) {
           this.loadingReplyParents.add(root.id);
+          this.pendingRevealReplyParent = root.id;
           expansion.set(root.id, batch || 10);
           this.onRequestReplies?.(root.id);
           this.renderKeeping(root.id);
           return;
         }
+        const opening = !amount;
         if (amount) {
           expansion.set(root.id, 0);
+          if (this.pendingRevealReplyParent === root.id) this.pendingRevealReplyParent = null;
           if (jumpIndex) this.jumpReply = null;
         } else {
           expansion.set(root.id, batch);
@@ -1636,6 +2019,11 @@ export class CommentsView {
           }
         }
         this.renderKeeping(root.id);
+        if (opening) {
+          const parentEl = this.nodes.get(root.id)?.element;
+          const threadEl = parentEl?.closest?.('.thread') || parentEl;
+          if (threadEl) this.revealElementInView(threadEl, { anchorTopEl: parentEl || threadEl, smooth: true });
+        }
       });
       toggle.classList.add('reply-toggle');
       toggle.disabled = loadingReplies;
@@ -1646,7 +2034,8 @@ export class CommentsView {
     if (hasHiddenReplies) {
       const ctxLabel = fullOpen ? 'Matched only' : 'Full thread (' + (allReplies.length + 1).toLocaleString() + ')';
       const ctxBtn = button(ctxLabel, 'text-button thread-context-btn', () => {
-        if (this.fullThreads.has(root.id)) {
+        const openingFull = !this.fullThreads.has(root.id);
+        if (!openingFull) {
           this.fullThreads.delete(root.id);
           expansion.set(root.id, matchedReplies ? batch : 0);
         } else {
@@ -1654,6 +2043,11 @@ export class CommentsView {
           expansion.set(root.id, allReplies.length);
         }
         this.renderKeeping(root.id);
+        if (openingFull) {
+          const parentEl = this.nodes.get(root.id)?.element;
+          const threadEl = parentEl?.closest?.('.thread') || parentEl;
+          if (threadEl) this.revealElementInView(threadEl, { anchorTopEl: parentEl || threadEl, smooth: true });
+        }
       });
       ctxBtn.title = fullOpen ? 'Show only matching comments in this thread' : 'View this comment in its full thread context';
       rootRow.actions.append(ctxBtn);
@@ -1678,9 +2072,19 @@ export class CommentsView {
       }
       if (amount < count) {
         const next = Math.min(batch, count - amount);
+        const firstNewReplyId = activeReplies[amount]?.id || null;
         list.append(button('Show ' + next + ' more ' + (next === 1 ? 'reply' : 'replies'), 'text-button', () => {
           expansion.set(root.id, amount + batch);
           this.renderKeeping(root.id);
+          const parentEl = this.nodes.get(root.id)?.element;
+          const threadEl = parentEl?.closest?.('.thread') || parentEl;
+          const firstNewEl = firstNewReplyId ? this.nodes.get(firstNewReplyId)?.element : null;
+          if (threadEl) {
+            this.revealElementInView(threadEl, {
+              anchorTopEl: firstNewEl || parentEl || threadEl,
+              smooth: true,
+            });
+          }
         }));
       } else if (!hasActive && this.isStreaming && !this.completedReplyParents.has(root.id) && count < expectedReplies) {
         const loadingMore = document.createElement('span');
@@ -1726,6 +2130,15 @@ export class CommentsView {
     published.className = 'published';
     published.textContent = record.published || '';
     byline.append(author, published);
+    let newBadge = null;
+    if (!isReply && this.newCommentIds?.has(record.id)) {
+      element.classList.add('is-new-comment');
+      newBadge = document.createElement('span');
+      newBadge.className = 'new-comment-badge';
+      newBadge.textContent = 'New';
+      newBadge.title = 'New comment added while reading';
+      byline.append(newBadge);
+    }
     if (match) {
       const badge = document.createElement('span');
       badge.className = 'match-badge' + (match.matchType === 'exact' || match.matchType === 'regex' ? ' exact' : match.semanticPct ? ' semantic' : '');
@@ -1768,11 +2181,15 @@ export class CommentsView {
         this.syncRowReadMore(rowRef);
         const totalWords = Math.max(1, countWords(rowRef.text?.textContent || record.text || ''));
         const listRect = this.list.getBoundingClientRect();
+        const visibleBottom = this.getVisibleBottom(listRect);
+        const visibleHeight = Math.max(48, visibleBottom - listRect.top);
         const elRect = rowRef.element.getBoundingClientRect();
-        const fullyVisibleInViewport = elRect.bottom <= listRect.bottom + 4;
+        const willFitAfterReveal = expanded && (elRect.height <= visibleHeight - 16);
+        const fullyVisibleInViewport = elRect.bottom <= visibleBottom + 4 || willFitAfterReveal;
         const visibleWordsNow = expanded
           ? (fullyVisibleInViewport ? totalWords : this.measureRowVisibleWords(rowRef, { viewportClip: true }))
           : this.measureRowVisibleWords(rowRef, { viewportClip: false });
+        // Notify auto-scroll first because handleReadMoreAutoScroll cancels active animations before rescheduling.
         this.onReadMoreToggle?.({
           id: record.id,
           expanded,
@@ -1781,6 +2198,10 @@ export class CommentsView {
           totalWords,
           fullyVisibleInViewport,
         });
+        if (expanded) {
+          this.revealElementInView(rowRef.element, { anchorTopEl: rowRef.element, smooth: true });
+        }
+        this.updateNewScrollbarMarkers();
       } else {
         this.updateMarks();
       }
@@ -1824,7 +2245,7 @@ export class CommentsView {
       element.prepend(spacer);
     }
 
-    const row = { element, text, actions, more, record, avatarEl: avatar, avatarHydrated, displayed: null, highlightKey: '', clamp: null };
+    const row = { element, text, actions, more, record, avatarEl: avatar, avatarHydrated, newBadge, displayed: null, highlightKey: '', clamp: null };
     this.nodes.set(record.id, row);
     return row;
   }

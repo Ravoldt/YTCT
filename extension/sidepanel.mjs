@@ -131,6 +131,7 @@ let toastTimer = null;
 let toastExitTimer = null;
 let semanticQueuedIds = new Set();
 let viewMenuOpen = false;
+let userChangedViewMode = false;
 let autoScrollUserPaused = false;
 let autoScrollPausedUntil = 0;
 let autoScrollTimer = null;
@@ -177,7 +178,8 @@ function setLlmConfig(next) {
 
 let viewer = null;
 viewer = new CommentsView({
-  list: byId('comments'), inner: byId('comments-inner'), count: byId('count'), follow: byId('follow'),
+  list: byId('comments'), inner: byId('comments-inner'), scrollMarkers: byId('new-scroll-markers'),
+  count: byId('count'), follow: byId('follow'),
   timestampOnly: byId('timestamp-only'), playhead: byId('playhead-time'),
   seek: (seconds) => tab('seek', { seconds }),
   onFilterChange: (summary) => {
@@ -194,6 +196,10 @@ viewer = new CommentsView({
   onReadMoreToggle: (info) => {
     handleReadMoreAutoScroll(info);
   },
+  getBottomObstruction: () => {
+    const stack = byId('ask-overlay-stack');
+    return stack ? Math.max(0, stack.getBoundingClientRect().height) : 0;
+  },
 });
 const actions = {
   seek: (seconds) => tab('seek', { seconds }),
@@ -207,6 +213,7 @@ const actions = {
       searchFilters = defaultFilters();
       searchIsRegex = false;
       query.value = '';
+      searchDraft = '';
       updateSearchUi();
     }
   },
@@ -1260,6 +1267,7 @@ function setAskExpanded(expanded) {
 
 function setMode(next) {
   if (next === mode) return;
+  const savedScrollTop = viewer?.list ? viewer.list.scrollTop : 0;
   if (mode === 'search') searchDraft = query.value;
   else questionDraft = askInput.value;
   clearTimeout(searchTimer);
@@ -1287,20 +1295,29 @@ function setMode(next) {
   byId('ai-mode').setAttribute('aria-pressed', String(ai));
   if (ai) askInput.value = questionDraft;
   else query.value = searchDraft;
+  const restoreFeedScroll = () => {
+    if (!viewer?.list) return;
+    if (Math.abs(viewer.list.scrollTop - savedScrollTop) >= 1) {
+      viewer.holdScroll(250);
+      viewer.list.scrollTop = savedScrollTop;
+      viewer.expectedScrollTop = viewer.list.scrollTop;
+    }
+  };
   if (ai) {
     setUnreadAskAnswer(false);
-    if (viewer.query) viewer.setSearchState({ query: '' });
     applyAssistantName();
     renderTelemetry();
     chat.scrollTop = chat.scrollHeight;
     resizeAskInput();
-    requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); });
+    restoreFeedScroll();
+    requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); restoreFeedScroll(); });
   } else {
     if (!job && !telemetryTesting && leaseRequested) release();
     updateAskModeIndicator();
     resizeSearchInput();
-    requestAnimationFrame(resizeSearchInput);
-    if (query.value.trim() || viewer.query) applySearchNow();
+    restoreFeedScroll();
+    requestAnimationFrame(() => { resizeSearchInput(); restoreFeedScroll(); });
+    if (query.value.trim() !== (viewer?.query || '')) applySearchNow();
     else {
       updateSearchUi();
       if (searchMode === 'semantic' && settings.semanticSearchEnabled && state?.entry
@@ -1333,24 +1350,50 @@ function countBaseline(entry) {
   return Math.max(reported, loaded);
 }
 
-function canAutoRefreshNewest(current) {
+function preferredSortForActiveView() {
+  const vm = viewer?.getViewMode?.() || settings.defaultViewMode || 'top';
+  return vm === 'newest' ? 'newest' : 'top';
+}
+
+function syncPreferredSortToTab() {
+  if (!state?.key) return;
+  tab('set-view-mode', { viewMode: viewer?.getViewMode?.() || settings.defaultViewMode || 'top' }).catch(() => {});
+}
+
+function canAutoRefresh(current) {
+  if (!settings.autoRefreshEnabled) return false;
   if (!current || state !== current || !current.entry || current.entry.streaming) return false;
   if (current.progress?.running || current.autoRefreshInFlight) return false;
-  if (viewer?.getViewMode() !== 'newest') return false;
+  if (document.visibilityState === 'hidden') return false;
   const snap = current.entry.snapshot;
   if (!snap?.comments?.length || snap.collection?.status === 'partial' || snap.collection?.limitReached) return false;
   return true;
 }
 
-function maybeAutoRefreshNewest(current, liveCount = 0) {
-  if (!canAutoRefreshNewest(current)) return false;
+function maybeAutoRefresh(current, { liveCount = 0 } = {}) {
+  if (!canAutoRefresh(current)) return false;
+  const now = Date.now();
+  if (now - (current.lastAutoRefreshAt || 0) < 30000) return false;
+  const minNew = Math.max(0, Math.floor(Number(settings.autoRefreshMinNew) || 0));
+  const intervalMinutes = Math.max(0, Math.floor(Number(settings.autoRefreshMinutes) || 0));
+  if (minNew === 0 && intervalMinutes === 0) return false;
+
   const baseline = countBaseline(current.entry);
   const targetLive = Number(liveCount) || (baseline + newCommentsCount);
-  if (targetLive <= baseline) return false;
-  if (targetLive <= (current.lastAutoRefreshLiveCount || 0)) return false;
-  if (Date.now() - (current.lastAutoRefreshAt || 0) < 30000) return false;
-  current.lastAutoRefreshLiveCount = targetLive;
-  current.lastAutoRefreshAt = Date.now();
+  const diff = targetLive > baseline ? targetLive - baseline : 0;
+  const countDue = minNew > 0 && diff >= minNew && targetLive > (current.lastAutoRefreshLiveCount || 0);
+
+  const lastCollectedAt = Math.max(
+    Number(current.lastAutoRefreshAt) || 0,
+    YTCT.exportTimestamp(current.entry)?.getTime() || 0,
+  );
+  const timeDue = intervalMinutes > 0 && lastCollectedAt > 0 && (now - lastCollectedAt) >= intervalMinutes * 60000;
+
+  if (!countDue && !timeDue) return false;
+  if (targetLive > 0) {
+    current.lastAutoRefreshLiveCount = Math.max(Number(current.lastAutoRefreshLiveCount) || 0, targetLive);
+  }
+  current.lastAutoRefreshAt = now;
   current.autoRefreshInFlight = true;
   collect(false, { autoRefresh: true }).finally(() => {
     if (current) current.autoRefreshInFlight = false;
@@ -1361,25 +1404,29 @@ function maybeAutoRefreshNewest(current, liveCount = 0) {
 async function checkNewComments(current, { minIntervalMs = 0 } = {}) {
   if (!current || state !== current || !current.entry || current.entry.streaming || current.progress?.running || countCheckInFlight) return;
   const now = Date.now();
-  if (minIntervalMs > 0 && now - lastCountCheckAt < minIntervalMs) return;
+  if (minIntervalMs > 0 && now - lastCountCheckAt < minIntervalMs) {
+    maybeAutoRefresh(current);
+    return;
+  }
   countCheckInFlight = true;
   lastCountCheckAt = now;
+  let live = 0;
   try {
     const result = await tab('check-count');
     if (state !== current || !current.entry || current.entry.streaming || current.progress?.running) return;
-    const live = Number(typeof result === 'number' ? result : result?.count) || 0;
+    live = Number(typeof result === 'number' ? result : result?.count) || 0;
     const baseline = countBaseline(current.entry);
     const diff = live > baseline ? live - baseline : 0;
     if (diff !== newCommentsCount) {
       newCommentsCount = diff;
       updatePageHeader();
     }
-    if (diff > 0) maybeAutoRefreshNewest(current, live);
   } catch {
     // Ignore transient errors while checking reported comment count.
   } finally {
     countCheckInFlight = false;
   }
+  maybeAutoRefresh(current, { liveCount: live });
 }
 
 function startCountPolling(current, checkImmediately = false) {
@@ -1387,7 +1434,9 @@ function startCountPolling(current, checkImmediately = false) {
   countPollTimer = null;
   if (!current || state !== current || !current.entry || current.entry.streaming) return;
   if (checkImmediately) checkNewComments(current);
-  countPollTimer = setInterval(() => checkNewComments(current), 45000);
+  else maybeAutoRefresh(current);
+  const intervalMs = settings.autoRefreshEnabled ? 30000 : 45000;
+  countPollTimer = setInterval(() => checkNewComments(current), intervalMs);
 }
 
 function resetView(info) {
@@ -1423,6 +1472,7 @@ function resetView(info) {
   semanticLastTotal = 0;
   semanticQueuedIds.clear();
   setViewMenuOpen(false);
+  userChangedViewMode = false;
   autoScrollPausedUntil = 0;
   stopAutoScrollActivity();
   byId('embed-progress').hidden = true;
@@ -1453,6 +1503,7 @@ function resetView(info) {
     request.reject(new Error('YouTube source changed.'));
   }
   pending.clear();
+  if (state?.key) syncPreferredSortToTab();
   updateSearchUi();
   renderSearchMetaAndDiagnostics();
   updatePageHeader();
@@ -1609,6 +1660,8 @@ function flushStreamViewer(current) {
   viewer.load(streamEntry, {
     streaming: true,
     completedReplyParents,
+    preserveScroll: true,
+    markNewComments: false,
   });
   updateSearchUi();
   updatePageHeader();
@@ -1664,7 +1717,7 @@ function applyStreamBatch(current, batch) {
   }
 }
 
-function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvatarsKey = '' } = {}) {
+function adoptEntry(entry, { checkNow = false, preserveScroll = false, markNewComments = false, lazyAvatarsKey = '' } = {}) {
   if (!state || !entry) return;
   clearTimeout(streamRenderTimer);
   streamRenderTimer = null;
@@ -1681,7 +1734,12 @@ function adoptEntry(entry, { checkNow = false, preserveScroll = false, lazyAvata
     ? makeLazyAvatarLoader(state.avatarKey)
     : null;
   if (wasStreaming || entry.snapshot?.exportedAt !== previous?.snapshot?.exportedAt || entry.markdown !== previous?.markdown || !previous) {
-    viewer.load(entry, { streaming: false, preserveScroll, loadAvatars });
+    viewer.load(entry, {
+      streaming: false,
+      preserveScroll: preserveScroll || wasStreaming,
+      markNewComments: !wasStreaming && markNewComments,
+      loadAvatars,
+    });
     updateSearchUi();
     if (searchMode === 'semantic' && settings.semanticSearchEnabled && !searchIsRegex) {
       ensureSemanticIndexed();
@@ -3451,7 +3509,8 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
     // A failed page may belong to a parent well outside the incremental scan.
     // Rebuild partial snapshots, including after the page or browser was reloaded.
     const startFresh = fresh || (!!current.entry && !isStreaming);
-    await tab('collect', { fresh: startFresh });
+    const preferredSort = typeof preferredSortForActiveView === 'function' ? preferredSortForActiveView() : 'top';
+    await tab('collect', { fresh: startFresh, preferredSort });
   } catch (error) {
     if (current === state) {
       current.lastCollectWasAuto = false;
@@ -3555,8 +3614,9 @@ async function mergeDeltaEntry(current, delta) {
   const mergedRaw = { ...current.entry, snapshot: mergedSnapshot };
   newCommentsCount = 0;
   if (additions.length > 0) {
-    const preserveScroll = wasAutoRefresh && viewer.list.scrollTop > 24;
-    await receiveEntry(current, mergedRaw, { preserveScroll });
+    const preserveScroll = wasAutoRefresh || viewer.list.scrollTop > 24;
+    const markNewComments = wasAutoRefresh || viewer.list.scrollTop > 24;
+    await receiveEntry(current, mergedRaw, { preserveScroll, markNewComments });
     if (state === current && current.entry.snapshot.collection.status === 'partial') {
       notice(current.entry.snapshot.collection.reason || 'Refresh was incomplete.');
     } else if (state === current) {
@@ -3575,10 +3635,10 @@ async function mergeDeltaEntry(current, delta) {
   }
 }
 
-async function receiveEntry(current, raw, { preserveScroll = false } = {}) {
+async function receiveEntry(current, raw, { preserveScroll = false, markNewComments = false } = {}) {
   const entry = normalizeEntry(current.key, raw, { maxLimitMB: settings.commentSizeLimitMB });
   if (state !== current) return;
-  adoptEntry(entry, { preserveScroll, lazyAvatarsKey: hasIndexedDb() ? current.key : '' });
+  adoptEntry(entry, { preserveScroll, markNewComments, lazyAvatarsKey: hasIndexedDb() ? current.key : '' });
   const result = await persistEntryToStore(current, entry);
   if (result?.reason && state === current) notice(result.reason);
 }
@@ -3636,6 +3696,10 @@ async function showSettings() {
     byId('font-scale-value').textContent = settings.fontScale + '%';
     const excludeLiveInput = config.elements.namedItem('excludeLiveTheater');
     if (excludeLiveInput) excludeLiveInput.disabled = !settings.linkTheater;
+    const autoRefreshMinNewInput = config.elements.namedItem('autoRefreshMinNew');
+    if (autoRefreshMinNewInput) autoRefreshMinNewInput.disabled = !settings.autoRefreshEnabled;
+    const autoRefreshMinutesInput = config.elements.namedItem('autoRefreshMinutes');
+    if (autoRefreshMinutesInput) autoRefreshMinutesInput.disabled = !settings.autoRefreshEnabled;
     config.elements.namedItem('stackWindow').disabled = !settings.stackComments;
     const wpmInput = config.elements.namedItem('autoScrollWpm');
     if (wpmInput) wpmInput.disabled = !settings.autoScrollEnabled;
@@ -3700,6 +3764,15 @@ async function saveSettings(event) {
       || previous.autoScrollDurationMs !== settings.autoScrollDurationMs) {
       if (!previous.autoScrollEnabled && settings.autoScrollEnabled) autoScrollUserPaused = false;
       autoScrollPausedUntil = 0;
+    }
+    if (previous.defaultViewMode !== settings.defaultViewMode) {
+      viewer.setViewMode(settings.defaultViewMode);
+      syncPreferredSortToTab();
+    }
+    if (previous.autoRefreshEnabled !== settings.autoRefreshEnabled
+      || previous.autoRefreshMinNew !== settings.autoRefreshMinNew
+      || previous.autoRefreshMinutes !== settings.autoRefreshMinutes) {
+      if (state?.entry && !state.entry.streaming) startCountPolling(state, false);
     }
     updateFeedToolsUi();
     applySearchNow();
@@ -5061,15 +5134,28 @@ let askHeight = preferredAskHeight;
 let askDrag = null;
 
 function reservedHeightOutsideAsk() {
-  let used = 68; // #comments min-height so comment feed stays reachable
+  let used = 68; // keep top strip of #comments reachable above Ask overlay
   for (const el of document.body.children) {
-    if (el === askSection || el.id === 'comments' || el.id === 'toast' || el.tagName === 'DIALOG' || el.tagName === 'SCRIPT' || el.hidden) continue;
+    if (el.id === 'feed-stage' || el === askSection || el.id === 'comments' || el.id === 'toast' || el.tagName === 'DIALOG' || el.tagName === 'SCRIPT' || el.hidden) continue;
     used += el.getBoundingClientRect().height;
+  }
+  if (telemetryDrawer && !telemetryDrawer.hidden) {
+    used += telemetryDrawer.getBoundingClientRect().height;
   }
   return Math.ceil(used);
 }
 
-const askMax = () => Math.max(ASK_MIN, window.innerHeight - reservedHeightOutsideAsk());
+const askMax = () => {
+  const stage = byId('feed-stage');
+  const stageHeight = stage ? stage.getBoundingClientRect().height : 0;
+  const telemetryH = telemetryDrawer && !telemetryDrawer.hidden
+    ? telemetryDrawer.getBoundingClientRect().height
+    : 0;
+  if (stageHeight > 0) {
+    return Math.max(ASK_MIN, Math.floor(stageHeight - telemetryH - 68));
+  }
+  return Math.max(ASK_MIN, window.innerHeight - reservedHeightOutsideAsk());
+};
 
 function setAskHeight(height, persist = false, updatePreferred = true) {
   const max = askMax();
@@ -5205,12 +5291,13 @@ viewMenuEl?.addEventListener('keydown', (event) => {
 for (const item of viewMenuEl?.querySelectorAll('[data-view-mode]') || []) {
   item.addEventListener('click', () => {
     setViewMenuOpen(false);
+    userChangedViewMode = true;
     viewer.setViewMode(item.dataset.viewMode);
+    syncPreferredSortToTab();
     updateFeedToolsUi();
     viewMenuBtn?.focus();
-    if (item.dataset.viewMode === 'newest' && state?.entry && !state.entry.streaming) {
-      if (newCommentsCount > 0) maybeAutoRefreshNewest(state);
-      else checkNewComments(state, { minIntervalMs: 15000 });
+    if (settings.autoRefreshEnabled && state?.entry && !state.entry.streaming) {
+      if (!maybeAutoRefresh(state)) checkNewComments(state, { minIntervalMs: 15000 });
     }
   });
 }
@@ -5416,6 +5503,13 @@ config.elements.namedItem('fontScale').addEventListener('input', (event) => {
 config.elements.namedItem('linkTheater')?.addEventListener('change', (event) => {
   const excludeLiveInput = config.elements.namedItem('excludeLiveTheater');
   if (excludeLiveInput) excludeLiveInput.disabled = !event.target.checked;
+});
+config.elements.namedItem('autoRefreshEnabled')?.addEventListener('change', (event) => {
+  const disabled = !event.target.checked;
+  const minNewInput = config.elements.namedItem('autoRefreshMinNew');
+  if (minNewInput) minNewInput.disabled = disabled;
+  const minsInput = config.elements.namedItem('autoRefreshMinutes');
+  if (minsInput) minsInput.disabled = disabled;
 });
 config.elements.namedItem('stackComments').addEventListener('change', (event) => { config.elements.namedItem('stackWindow').disabled = !event.target.checked; });
 config.elements.namedItem('autoScrollEnabled')?.addEventListener('change', (event) => {
@@ -6037,6 +6131,13 @@ if (tabId > 0) {
     settings = value.settings;
     if (!query.value.trim()) searchMode = resolveDefaultSearchMode(settings);
     viewer.setSettings(settings);
+    if (!userChangedViewMode && settings.defaultViewMode) {
+      viewer.setViewMode(settings.defaultViewMode);
+      syncPreferredSortToTab();
+    }
+    if (state?.entry && !state.entry.streaming && settings.autoRefreshEnabled) {
+      startCountPolling(state, false);
+    }
     updateSearchUi();
     updateFeedToolsUi();
     if (searchMode === 'semantic' && settings.semanticSearchEnabled && !searchIsRegex && state?.entry) {

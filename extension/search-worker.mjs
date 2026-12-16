@@ -1,6 +1,10 @@
 // Dedicated Search Web Worker: runs Regex (with parent-side ReDoS timeout protection)
 // and opt-in local Semantic Search via vendored @huggingface/transformers (WebGPU / WASM).
-import { cosineInt8, quantizeVector, semanticModelSpec, textHash } from './search-engine.mjs';
+import { cosineInt8, patchWebGpuRequestAdapter, quantizeVector, semanticModelSpec, textHash } from './search-engine.mjs';
+
+// Patch WebGPU requestAdapter before Transformers.js / ONNX Runtime Web loads so
+// internal Emscripten/Dawn calls do not pass `powerPreference` on Windows (crbug.com/369219127).
+patchWebGpuRequestAdapter();
 
 const DB_NAME = 'ytct-embeddings-v1';
 const STORE_NAME = 'vectors';
@@ -260,6 +264,7 @@ async function loadCachedWasmBinary(wasmUrl, onProgress) {
 
 async function loadTransformers(onProgress) {
   if (!transformersMod) {
+    patchWebGpuRequestAdapter();
     const mod = await import('./vendor/transformers/transformers.min.js');
     const { env } = mod;
     env.allowLocalModels = false;
