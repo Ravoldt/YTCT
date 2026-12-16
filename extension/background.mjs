@@ -546,23 +546,100 @@ async function findExport(key, tabId, pageId, allowSaved, explicit) {
     const storageKey = temporaryKey(tabId, pageId, key);
     const temp = await getExportMeta(storageKey);
     if (temp?.ephemeral && temp.tabId === tabId && temp.pageId === pageId) {
-      return { location: 'idb', storageKey, ephemeral: true };
+      return {
+        location: 'idb', storageKey, ephemeral: true,
+        generation: temp.generation || '', savedAt: Number(temp.savedAt) || 0,
+      };
     }
   }
   if (allowSaved) {
     const meta = await getExportMeta(key);
-    if (meta && !meta.ephemeral) return { location: 'idb', storageKey: key, ephemeral: false };
+    if (meta && !meta.ephemeral) {
+      return {
+        location: 'idb', storageKey: key, ephemeral: false,
+        generation: meta.generation || '', savedAt: Number(meta.savedAt) || 0,
+      };
+    }
   }
   return null;
 }
 
-async function registerExport(generation, key, tabId, pageId, { settings, visits, index }, common) {
+function exportTimestampMs(raw) {
+  if (!raw) return 0;
+  const ts = Date.parse(String(raw));
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function shouldPreserveSavedExport(existingMeta, incomingMeta, {
+  pageId = '',
+  refresh = false,
+  fromPanel = false,
+  baseGeneration = '',
+  baseSavedAt = 0,
+  baseExportedAt = '',
+} = {}) {
+  if (!existingMeta || existingMeta.ephemeral || existingMeta.pending) return { preserve: false, kind: '' };
+  if (!existingMeta.snapshotMeta || !incomingMeta?.snapshotMeta) return { preserve: false, kind: '' };
+  const existingCol = normalizeCollection(existingMeta.snapshotMeta.collection, existingMeta.snapshotMeta.stats);
+  const incomingCol = normalizeCollection(incomingMeta.snapshotMeta.collection, incomingMeta.snapshotMeta.stats);
+  const existingComplete = existingCol.status === 'complete' && !existingCol.limitReached;
+  const incomingComplete = incomingCol.status === 'complete' && !incomingCol.limitReached;
+
+  // Never downgrade a complete saved export to a partial or size-limited one.
+  if (existingComplete && !incomingComplete) return { preserve: true, kind: 'downgrade' };
+
+  const existingCount = Math.max(0, Number(existingMeta.totalComments) || 0);
+  const incomingCount = Math.max(0, Number(incomingMeta.totalComments) || 0);
+  const existingExportedTs = exportTimestampMs(existingMeta.snapshotMeta.exportedAt);
+  const incomingExportedTs = exportTimestampMs(incomingMeta.snapshotMeta.exportedAt);
+  const baseExportedTs = exportTimestampMs(baseExportedAt);
+  const existingSavedAt = Math.max(0, Number(existingMeta.savedAt) || 0);
+  const otherTab = Boolean(existingMeta.pageId && pageId && existingMeta.pageId !== pageId);
+
+  if (existingExportedTs > 0 && incomingExportedTs > 0 && incomingExportedTs < existingExportedTs) {
+    return { preserve: true, kind: 'stale' };
+  }
+
+  if (refresh) {
+    if (baseGeneration && existingMeta.generation && existingMeta.generation !== baseGeneration) {
+      return { preserve: true, kind: 'stale' };
+    }
+    if (baseSavedAt > 0 && existingSavedAt > baseSavedAt) {
+      return { preserve: true, kind: 'stale' };
+    }
+    if (baseExportedTs > 0 && existingExportedTs > baseExportedTs) {
+      return { preserve: true, kind: 'stale' };
+    }
+    if (incomingCount < existingCount) {
+      return { preserve: true, kind: 'stale' };
+    }
+    if (otherTab && !baseGeneration && !baseSavedAt && !baseExportedTs && incomingCount <= existingCount) {
+      return { preserve: true, kind: 'stale' };
+    }
+  } else if (fromPanel) {
+    if (otherTab && existingComplete && incomingCount < existingCount) {
+      return { preserve: true, kind: 'stale' };
+    }
+    if (baseGeneration && existingMeta.generation && existingMeta.generation !== baseGeneration && incomingCount <= existingCount) {
+      return { preserve: true, kind: 'stale' };
+    }
+  }
+
+  return { preserve: false, kind: '' };
+}
+
+async function registerExport(generation, key, tabId, pageId, { settings, visits, index }, common, options = {}) {
   const row = await getExportMeta(generation);
   if (!row?.pending || !row.ready || row.sourceKey !== key || row.tabId !== tabId || row.pageId !== pageId) {
     throw new Error('No completed export for this page.');
   }
   const { bytes } = row;
-  const saved = settings.cacheEnabled && bytes <= common.limit;
+  const withinBudget = settings.cacheEnabled && bytes <= common.limit;
+  const existingMeta = withinBudget ? await getExportMeta(key) : null;
+  const guard = withinBudget
+    ? shouldPreserveSavedExport(existingMeta, row, { ...options, pageId })
+    : { preserve: false, kind: '' };
+  const saved = withinBudget && !guard.preserve;
   const temp = temporaryKey(tabId, pageId, key);
   const storageKey = saved ? key : temp;
   await publishExport(generation, storageKey, !saved);
@@ -570,17 +647,27 @@ async function registerExport(generation, key, tabId, pageId, { settings, visits
     if (common.removed.length) await persistCache(index, common.removed);
     return {
       saved, storageKey, ephemeral: true, bytes,
-      ...(settings.cacheEnabled ? { reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' } : {}),
+      ...(guard.preserve ? {
+        preservedSaved: true,
+        stale: guard.kind === 'stale',
+        downgraded: guard.kind === 'downgrade',
+      } : {}),
+      ...(settings.cacheEnabled && !withinBudget ? { reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' } : {}),
     };
   }
+  const savedAt = Date.now();
   index[key] = {
-    savedAt: Date.now(), pageId, used: visits[tabId].used, bytes,
+    savedAt, pageId, used: visits[tabId].used, bytes,
     status: row.snapshotMeta?.collection?.status || 'imported',
+    limitReached: !!row.snapshotMeta?.collection?.limitReached,
+    totalComments: Number(row.totalComments) || 0,
+    exportedAt: row.snapshotMeta?.exportedAt || '',
+    generation,
   };
   const result = prune(index, settings, visits, key);
   await persistCache(index, [...common.removed, ...result.removed].filter((item) => item !== entryKey(key)));
   await deleteExport(temp);
-  return { saved, storageKey, bytes };
+  return { saved, storageKey, bytes, generation, savedAt };
 }
 
 async function setVisit(tabId, key, pageId = '') {
@@ -781,7 +868,10 @@ async function handleHandoff(message, tabId) {
       stem: YTCT.sanitizeName(String(stem || ''), 180), snapshotMeta,
       totalComments: meta.totalComments, chunkCount: meta.totalChunks,
     });
-    const result = await registerExport(handoff.generation, key, tabId, pageId, cache, prune(index, settings, visits));
+    const result = await registerExport(handoff.generation, key, tabId, pageId, cache, prune(index, settings, visits), {
+      fromPanel: false,
+      refresh: false,
+    });
     tabHandoffs.delete(id);
     return result;
   } catch (error) {
@@ -852,8 +942,15 @@ async function cacheAction(message, tabId) {
     }
     return { location: 'legacy', entry: clean };
   }
+  const registerOptions = {
+    fromPanel: true,
+    refresh: message.refresh === true,
+    baseGeneration: typeof message.baseGeneration === 'string' ? message.baseGeneration : '',
+    baseSavedAt: Number(message.baseSavedAt) || 0,
+    baseExportedAt: typeof message.baseExportedAt === 'string' ? message.baseExportedAt : '',
+  };
   if (message.type === 'cache-register') {
-    return registerExport(message.generation, key, tabId, message.pageId, { settings, visits, index }, common);
+    return registerExport(message.generation, key, tabId, message.pageId, { settings, visits, index }, common, registerOptions);
   }
   if (message.type === 'mark-used') {
     visits[tabId].used = true;
@@ -867,7 +964,7 @@ async function cacheAction(message, tabId) {
   if (hasIndexedDb()) {
     const { generation } = await putExportChunked(key, entry, { defer: true, tabId, pageId: message.pageId });
     try {
-      return await registerExport(generation, key, tabId, message.pageId, { settings, visits, index }, common);
+      return await registerExport(generation, key, tabId, message.pageId, { settings, visits, index }, common, registerOptions);
     } catch (error) {
       await deleteExport(generation).catch(() => {});
       throw error;
@@ -877,21 +974,51 @@ async function cacheAction(message, tabId) {
     if (common.removed.length) await persistCache(index, common.removed);
     return { saved: false };
   }
+  const existingLegacy = index[key] ? (await chrome.storage.local.get(entryKey(key)))[entryKey(key)] : null;
+  if (existingLegacy?.snapshot && entry.snapshot) {
+    const legacyExistingMeta = {
+      ephemeral: false,
+      pending: false,
+      pageId: index[key]?.pageId || '',
+      savedAt: index[key]?.savedAt || 0,
+      generation: index[key]?.generation || '',
+      totalComments: Array.isArray(existingLegacy.snapshot.comments) ? existingLegacy.snapshot.comments.length : 0,
+      snapshotMeta: existingLegacy.snapshot,
+    };
+    const legacyIncomingMeta = {
+      totalComments: Array.isArray(entry.snapshot.comments) ? entry.snapshot.comments.length : 0,
+      snapshotMeta: entry.snapshot,
+    };
+    const guard = shouldPreserveSavedExport(legacyExistingMeta, legacyIncomingMeta, { ...registerOptions, pageId: message.pageId });
+    if (guard.preserve) {
+      if (common.removed.length) await persistCache(index, common.removed);
+      return {
+        saved: false,
+        preservedSaved: true,
+        stale: guard.kind === 'stale',
+        downgraded: guard.kind === 'downgrade',
+      };
+    }
+  }
   const bytes = new Blob([JSON.stringify(entry)]).size;
   if (bytes > common.limit) {
     if (common.removed.length) await persistCache(index, common.removed);
     return { saved: false, reason: 'This export exceeds the cache limit. Increase it in Settings to keep this export.' };
   }
+  const savedAt = Date.now();
   index[key] = {
-    savedAt: Date.now(),
+    savedAt,
     pageId: message.pageId,
     used: visits[tabId].used,
     bytes,
     status: entry.snapshot?.collection?.status || 'imported',
+    limitReached: !!entry.snapshot?.collection?.limitReached,
+    totalComments: Array.isArray(entry.snapshot?.comments) ? entry.snapshot.comments.length : 0,
+    exportedAt: entry.snapshot?.exportedAt || '',
   };
   const result = prune(index, settings, visits, key);
   await persistCache(index, [...common.removed, ...result.removed].filter((removed) => removed !== entryKey(key)), { [entryKey(key)]: entry });
-  return { saved: true };
+  return { saved: true, savedAt };
 }
 
 function localModelKey(provider, endpoint, model) {

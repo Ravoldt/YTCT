@@ -1,11 +1,12 @@
 const {
   DEFAULT_COMMENT_LIMIT_MB, compactAvatarUrl, maxCommentsForLimitMB, maxEntryBytesForLimitMB,
-  markdownSourceKey, normalizeCommentSizeLimitMB, sanitizeName, sourceKey, sourceLink, unpackComment,
+  markdownSourceKey, normalizeCommentSizeLimitMB, packComment, sanitizeName, sourceKey, sourceLink, unpackComment,
 } = YTCT;
 const cdn = new Set(['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com']);
 const text = (value, limit = 4096) => typeof value === 'string' ? value.slice(0, limit) : '';
 const count = (value) => Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
-const size = (value) => new Blob([JSON.stringify(value)]).size;
+const encoder = new TextEncoder();
+const size = (value) => encoder.encode(JSON.stringify(value)).byteLength;
 
 function isEmoteHost(hostname) {
   return cdn.has(hostname)
@@ -171,11 +172,16 @@ export function normalizeEntry(key, input, { maxLimitMB = DEFAULT_COMMENT_LIMIT_
   const avatars = sanitizeAvatars(snapshot.avatars, maxComments) || Object.create(null);
   const seen = new Set();
   const comments = [];
+  let compactCommentsBytes = 0;
   for (const rawComment of snapshot.comments) {
     const clean = normalizeComment(rawComment, avatars);
     if (!clean || seen.has(clean.id)) throw new Error('The export has invalid or duplicate comments.');
     seen.add(clean.id);
     comments.push(clean);
+    if (!skipSizeCheck) {
+      const packed = packComment(clean);
+      if (packed) compactCommentsBytes += size(packed) + 1;
+    }
   }
   const cleanAvatars = Object.keys(avatars).length ? { ...avatars } : null;
   const result = {
@@ -197,8 +203,11 @@ export function normalizeEntry(key, input, { maxLimitMB = DEFAULT_COMMENT_LIMIT_
     },
     ...(transcript && { transcript }),
   };
-  if (!skipSizeCheck && size(result) > maxBytes) {
-    throw new Error('This export exceeds the ' + limitLabel + ' limit.');
+  if (!skipSizeCheck) {
+    const envelopeBytes = size({ ...result, snapshot: { ...result.snapshot, comments: [] } });
+    if (envelopeBytes + compactCommentsBytes > maxBytes) {
+      throw new Error('This export exceeds the ' + limitLabel + ' limit.');
+    }
   }
   return result;
 }

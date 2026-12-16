@@ -6,6 +6,8 @@ globalThis.YTCT = (() => {
   const DEFAULT_COMMENT_LIMIT_MB = 15;
   const COMMENT_CHUNK_SIZE = 5000;
   const AVATAR_SUFFIX_88 = '=s88-c-k-c0x00ffffff-no-rj';
+  const utf8Encoder = new TextEncoder();
+  const utf8ByteLength = (str) => utf8Encoder.encode(str).byteLength;
 
   function normalizeCommentSizeLimitMB(raw) {
     const n = Math.floor(Number(raw));
@@ -178,6 +180,31 @@ globalThis.YTCT = (() => {
       return expandAvatarUrl(avatars[channelId]);
     }
     return '';
+  }
+
+  function compactCommentsByteSize(comments, avatars = null) {
+    const seenAvatars = Object.create(null);
+    let total = 0;
+    if (avatars && typeof avatars === 'object') {
+      for (const [cid, raw] of Object.entries(avatars)) {
+        if (!cid || cid === '__proto__' || cid === 'constructor' || cid === 'prototype') continue;
+        const comp = compactAvatarUrl(raw);
+        if (!comp || Object.hasOwn(seenAvatars, cid)) continue;
+        seenAvatars[cid] = comp;
+        total += utf8ByteLength(cid) + utf8ByteLength(comp) + 6;
+      }
+    }
+    for (const raw of comments || []) {
+      const cid = typeof raw?.authorChannelId === 'string' ? raw.authorChannelId : (typeof raw?.c === 'string' ? raw.c : '');
+      const hadAvatar = !!(cid && Object.hasOwn(seenAvatars, cid));
+      const packed = packComment(raw, seenAvatars);
+      if (!packed) continue;
+      total += utf8ByteLength(JSON.stringify(packed)) + 1;
+      if (cid && !hadAvatar && Object.hasOwn(seenAvatars, cid)) {
+        total += utf8ByteLength(cid) + utf8ByteLength(seenAvatars[cid]) + 6;
+      }
+    }
+    return total;
   }
 
   function sourceKey(url) {
@@ -555,10 +582,70 @@ globalThis.YTCT = (() => {
     return comments;
   }
 
-  function commentRows(entry) {
+  function parseCommentRefNumber(ref) {
+    if (typeof ref !== 'string') return 0;
+    const match = /^C([1-9]\d*)$/i.exec(ref.trim());
+    return match ? Number(match[1]) : 0;
+  }
+
+  function collectPinnedRefs(source) {
+    const idToRef = new Map();
+    const refToId = new Map();
+    const usedNums = new Set();
+    const register = (id, ref) => {
+      if (typeof id !== 'string' || !id) return;
+      const num = parseCommentRefNumber(ref);
+      if (!num) return;
+      const canonical = 'C' + num;
+      if (idToRef.has(id) || refToId.has(canonical)) return;
+      idToRef.set(id, canonical);
+      refToId.set(canonical, id);
+      usedNums.add(num);
+    };
+    const visit = (item) => {
+      if (!item) return;
+      if (item instanceof Map || (typeof item.entries === 'function' && typeof item.get === 'function' && typeof item.has === 'function')) {
+        for (const [k, v] of item.entries()) {
+          if (parseCommentRefNumber(String(k))) register(v, k);
+          else register(k, v);
+        }
+      } else if (Array.isArray(item)) {
+        for (const entry of item) {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            if (parseCommentRefNumber(String(entry[0]))) register(entry[1], entry[0]);
+            else register(entry[0], entry[1]);
+          } else if (entry && typeof entry === 'object') {
+            if (Array.isArray(entry.comments)) visit(entry.comments);
+            else if (entry.ref && entry.comment?.id) register(entry.comment.id, entry.ref);
+          }
+        }
+      }
+    };
+    visit(source);
+    return { idToRef, refToId, usedNums };
+  }
+
+  function commentRows(entry, existingRefs = null) {
     const all = commentsFromExport(entry);
     if (!all.length && entry.markdown) return entry.markdown.split(/\r?\n/).map((text) => ({ text, cost: estimatedTokens(text) + 1 }));
-    const byId = new Map(all.map((comment, i) => [comment.id, 'C' + (i + 1)]));
+    const byId = new Map();
+    if (existingRefs) {
+      const { idToRef, usedNums } = collectPinnedRefs(existingRefs);
+      let nextNum = 1;
+      const allocRef = () => {
+        while (usedNums.has(nextNum)) nextNum++;
+        usedNums.add(nextNum);
+        return 'C' + nextNum++;
+      };
+      for (const comment of all) {
+        if (idToRef.has(comment.id)) byId.set(comment.id, idToRef.get(comment.id));
+      }
+      for (const comment of all) {
+        if (!byId.has(comment.id)) byId.set(comment.id, allocRef());
+      }
+    } else {
+      for (let i = 0; i < all.length; i++) byId.set(all[i].id, 'C' + (i + 1));
+    }
     const threads = new Map();
     const top = [];
     for (const comment of all) {
@@ -611,6 +698,22 @@ globalThis.YTCT = (() => {
     const { messages, remaining, trimmed } = fitFollowUp(history, question, session.contextWindow, budgetScale);
     const entry = session.entry;
     const meta = session.meta;
+    let commentRowList = session.commentRows;
+    if (Array.isArray(history) && history.length && Array.isArray(commentRowList) && commentRowList[0]?.comment) {
+      const pinned = collectPinnedRefs(history);
+      if (pinned.idToRef.size > 0) {
+        let conflict = false;
+        for (const row of commentRowList) {
+          const cid = row.comment?.id;
+          if (!cid) continue;
+          const expectedRef = pinned.idToRef.get(cid);
+          if (expectedRef && row.ref !== expectedRef) { conflict = true; break; }
+          const ownerId = pinned.refToId.get(row.ref);
+          if (ownerId && ownerId !== cid) { conflict = true; break; }
+        }
+        if (conflict) commentRowList = commentRows(entry, history);
+      }
+    }
     const transcript = settings.shareTranscript ? entry.transcript : null;
     const captionRows = transcript?.ok ? transcript.text.split('\n').map((text) => ({ text, cost: estimatedTokens(text) + 1 })) : [];
     const customPrompt = typeof settings?.systemPrompt === 'string' ? settings.systemPrompt.trim() : '';
@@ -631,10 +734,10 @@ globalThis.YTCT = (() => {
     // Let either source use the spare space. For oversized inputs, prefer comments
     // while reserving part of the window for the transcript.
     let captions = fitRows(captionRows, Math.floor(dataBudget / 3));
-    const comments = fitRows(session.commentRows, dataBudget - captions.used, !!session.commentRows[0]?.comment);
-    if (comments.rows.length === session.commentRows.length) captions = fitRows(captionRows, dataBudget - comments.used);
+    const comments = fitRows(commentRowList, dataBudget - captions.used, !!commentRowList[0]?.comment);
+    if (comments.rows.length === commentRowList.length) captions = fitRows(captionRows, dataBudget - comments.used);
 
-    const truncated = comments.rows.length < session.commentRows.length;
+    const truncated = comments.rows.length < commentRowList.length;
     const transcriptTruncated = captions.rows.length < captionRows.length;
     const material = [
       heading.rows.map((row) => row.text).join('\n'),
@@ -651,8 +754,8 @@ globalThis.YTCT = (() => {
     messages.unshift({ role: 'system', content: system });
     return {
       messages, trimmed, truncated, transcriptTruncated, transcriptIncluded: captions.rows.length,
-      included: comments.rows.length, total: session.commentRows.length,
-      links: citationLinks(session.key, meta.lengthSeconds, session.commentRows),
+      included: comments.rows.length, total: commentRowList.length,
+      links: citationLinks(session.key, meta.lengthSeconds, commentRowList),
     };
   }
 
@@ -791,5 +894,6 @@ globalThis.YTCT = (() => {
     buildAiContext, citationLinks, outputTokenBudget, estimatedTokens, maxEntryBytes,
     COMMENT_LIMIT_TIERS, DEFAULT_COMMENT_LIMIT_MB, COMMENT_CHUNK_SIZE,
     normalizeCommentSizeLimitMB, maxCommentBytesForLimitMB, maxEntryBytesForLimitMB, maxCommentsForLimitMB,
-    oversizedReportedThresholdForLimitMB, compactAvatarUrl, expandAvatarUrl, packComment, unpackComment, resolveCommentAvatar });
+    oversizedReportedThresholdForLimitMB, compactAvatarUrl, expandAvatarUrl, packComment, unpackComment, resolveCommentAvatar,
+    compactCommentsByteSize });
 })();

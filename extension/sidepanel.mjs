@@ -530,6 +530,7 @@ function clearChat({ forgetSession = true } = {}) {
   historyHasTranscript = false;
   activeConversationId = '';
   activeConversationTurns = [];
+  if (state) state.commentRefs = new Map();
   setAskHistoryOpen(false);
   chat.replaceChildren();
   resetVideoCost();
@@ -865,13 +866,15 @@ async function runSemanticQuery() {
   }
 }
 
-async function runWorkerRegexSearch(pattern) {
+async function runWorkerRegexSearch(pattern, { preserveScroll = false, markNewComments = false } = {}) {
+  const currentState = state;
   const reqSeq = ++activeRegexReqId;
   regexTimeoutError = '';
   const items = viewer.getCandidateRecords();
   try {
     const res = await postSearchWorker({ type: 'regex-search', pattern, items }, 500);
-    if (reqSeq !== activeRegexReqId || !searchIsRegex || query.value.trim() !== pattern) return;
+    const activePattern = (mode === 'search' ? query.value : (viewer?.query || searchDraft || query.value)).trim();
+    if (state !== currentState || reqSeq !== activeRegexReqId || !searchIsRegex || activePattern !== pattern) return;
     viewer.setSearchState({
       query: pattern,
       searchMode,
@@ -880,9 +883,9 @@ async function runWorkerRegexSearch(pattern) {
       sort: searchSort,
       sortPinned: searchSortPinned,
       regexHitIds: new Set(res.hitIds || []),
-    });
+    }, { preserveScroll, markNewComments });
   } catch (error) {
-    if (reqSeq !== activeRegexReqId) return;
+    if (state !== currentState || reqSeq !== activeRegexReqId) return;
     if (error.code === 'TIMEOUT') {
       killSearchWorker();
       regexTimeoutError = 'Regex took too long to evaluate — simplify nested quantifiers.';
@@ -894,10 +897,18 @@ async function runWorkerRegexSearch(pattern) {
         sort: searchSort,
         sortPinned: searchSortPinned,
         regexHitIds: new Set(),
-      });
+      }, { preserveScroll, markNewComments: false });
       renderSearchMetaAndDiagnostics();
     }
   }
+}
+
+function refreshActiveRegexSearch({ preserveScroll = false, markNewComments = false } = {}) {
+  if (!searchIsRegex || !state?.entry) return;
+  const pattern = (viewer?.query || (mode === 'search' ? query.value : searchDraft) || '').trim();
+  if (!pattern) return;
+  if (!validateRegex(pattern).ok) return;
+  runWorkerRegexSearch(pattern, { preserveScroll, markNewComments });
 }
 
 function applySearchNow({ immediateRegexHint = false } = {}) {
@@ -973,6 +984,7 @@ function updateSearchUi() {
   byId('f-min-replies').value = searchFilters.minReplies;
   byId('f-max-replies').value = searchFilters.maxReplies;
   byId('f-author').value = searchFilters.author;
+  syncOverlayInset();
 }
 
 function renderSearchMetaAndDiagnostics() {
@@ -1309,14 +1321,16 @@ function setMode(next) {
     renderTelemetry();
     chat.scrollTop = chat.scrollHeight;
     resizeAskInput();
+    syncOverlayInset();
     restoreFeedScroll();
-    requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); restoreFeedScroll(); });
+    requestAnimationFrame(() => { resizeAskInput(); clampAskPanel(); syncOverlayInset(); restoreFeedScroll(); });
   } else {
     if (!job && !telemetryTesting && leaseRequested) release();
     updateAskModeIndicator();
     resizeSearchInput();
+    syncOverlayInset();
     restoreFeedScroll();
-    requestAnimationFrame(() => { resizeSearchInput(); restoreFeedScroll(); });
+    requestAnimationFrame(() => { resizeSearchInput(); syncOverlayInset(); restoreFeedScroll(); });
     if (query.value.trim() !== (viewer?.query || '')) applySearchNow();
     else {
       updateSearchUi();
@@ -1390,9 +1404,7 @@ function maybeAutoRefresh(current, { liveCount = 0 } = {}) {
   const timeDue = intervalMinutes > 0 && lastCollectedAt > 0 && (now - lastCollectedAt) >= intervalMinutes * 60000;
 
   if (!countDue && !timeDue) return false;
-  if (targetLive > 0) {
-    current.lastAutoRefreshLiveCount = Math.max(Number(current.lastAutoRefreshLiveCount) || 0, targetLive);
-  }
+  current.pendingAutoRefreshTarget = countDue && targetLive > 0 ? targetLive : 0;
   current.lastAutoRefreshAt = now;
   current.autoRefreshInFlight = true;
   collect(false, { autoRefresh: true }).finally(() => {
@@ -1664,6 +1676,7 @@ function flushStreamViewer(current) {
     markNewComments: false,
   });
   updateSearchUi();
+  refreshActiveRegexSearch({ preserveScroll: true, markNewComments: false });
   updatePageHeader();
   updateComposer();
 }
@@ -1717,7 +1730,7 @@ function applyStreamBatch(current, batch) {
   }
 }
 
-function adoptEntry(entry, { checkNow = false, preserveScroll = false, markNewComments = false, lazyAvatarsKey = '' } = {}) {
+function adoptEntry(entry, { checkNow = false, preserveScroll = false, markNewComments = false, lazyAvatarsKey = '', savedGeneration = undefined, savedAt = undefined } = {}) {
   if (!state || !entry) return;
   clearTimeout(streamRenderTimer);
   streamRenderTimer = null;
@@ -1729,6 +1742,8 @@ function adoptEntry(entry, { checkNow = false, preserveScroll = false, markNewCo
   state.streamAvatars = null;
   state.entry = entry;
   state.avatarKey = entry.avatarKey || lazyAvatarsKey;
+  if (savedGeneration !== undefined) state.savedGeneration = savedGeneration || '';
+  if (savedAt !== undefined) state.savedAt = Number(savedAt) || 0;
   newCommentsCount = 0;
   const loadAvatars = !entry.snapshot?.avatars && entry.snapshot?.hasAvatars && state.avatarKey
     ? makeLazyAvatarLoader(state.avatarKey)
@@ -1741,6 +1756,10 @@ function adoptEntry(entry, { checkNow = false, preserveScroll = false, markNewCo
       loadAvatars,
     });
     updateSearchUi();
+    refreshActiveRegexSearch({
+      preserveScroll: preserveScroll || wasStreaming,
+      markNewComments: !wasStreaming && markNewComments,
+    });
     if (searchMode === 'semantic' && settings.semanticSearchEnabled && !searchIsRegex) {
       ensureSemanticIndexed();
     }
@@ -1790,7 +1809,8 @@ function linksForEntry() {
   if (!state?.key) return { key: '', duration: 0, comments: new Map(), authors: new Map() };
   if (!state.entry) return { key: state.key, duration: 0, comments: new Map(), authors: new Map() };
   const duration = state.entry.snapshot?.metadata?.lengthSeconds || 0;
-  return YTCT.citationLinks(state.key, duration, YTCT.commentRows(state.entry));
+  const refs = state.commentRefs instanceof Map && state.commentRefs.size ? state.commentRefs : null;
+  return YTCT.citationLinks(state.key, duration, YTCT.commentRows(state.entry, refs));
 }
 
 function linksForTurn(turn) {
@@ -1995,6 +2015,16 @@ function displayConversation(conv) {
   chat.replaceChildren();
   historyDestination = conv.destination;
   historyHasTranscript = !!conv.shareTranscript;
+  if (state) {
+    state.commentRefs = new Map();
+    for (const turn of activeConversationTurns) {
+      for (const pair of turn.comments || []) {
+        if (Array.isArray(pair) && pair[0] && pair[1] && !state.commentRefs.has(pair[1])) {
+          state.commentRefs.set(pair[1], pair[0]);
+        }
+      }
+    }
+  }
   let loadedCostTotal = 0;
   let loadedCostPrompts = 0;
   const allCitedIds = [];
@@ -2347,7 +2377,12 @@ async function preparePage(current) {
         const stored = await loadEntryFromIdb(cacheInfo.storageKey);
         if (state !== current) return;
         if (stored) {
-          adoptEntry(stored, { checkNow: true, lazyAvatarsKey: cacheInfo.storageKey });
+          adoptEntry(stored, {
+            checkNow: true,
+            lazyAvatarsKey: cacheInfo.storageKey,
+            savedGeneration: !cacheInfo.ephemeral ? (cacheInfo.generation || '') : '',
+            savedAt: !cacheInfo.ephemeral ? (cacheInfo.savedAt || 0) : 0,
+          });
           loadedFromCache = cacheInfo?.location === 'idb' && !cacheInfo.ephemeral;
         }
       } else if (cacheInfo?.location === 'legacy' && cacheInfo.entry) {
@@ -2436,7 +2471,12 @@ function accept(message) {
     const current = state;
     loadEntryFromIdb(message.storageKey).then((entry) => {
       if (state !== current || !entry) return;
-      adoptEntry(entry, { checkNow: false, lazyAvatarsKey: message.storageKey });
+      adoptEntry(entry, {
+        checkNow: false,
+        lazyAvatarsKey: message.storageKey,
+        savedGeneration: message.saved ? (message.generation || '') : '',
+        savedAt: message.saved ? (message.savedAt || 0) : 0,
+      });
       if (message.notice) notice(message.notice);
     }).catch((error) => {
       if (state === current) notice(error.message);
@@ -2975,6 +3015,7 @@ function renderTelemetry() {
   telemetryDrawer.hidden = !telemetryDrawerOpen || mode !== 'ai';
   byId('unpin-telemetry').disabled = profilePins.size === 0;
   clampAskPanel();
+  syncOverlayInset();
 }
 
 function updateTelemetryFromResponse({
@@ -3275,9 +3316,23 @@ async function ask(question) {
     const images = wantsImages ? current.images || await sourceImages(meta, signal) : [];
     signal.throwIfAborted();
     if (wantsImages) current.images = images;
+    const refMap = current.commentRefs instanceof Map ? current.commentRefs : (current.commentRefs = new Map());
+    for (const msg of history) {
+      for (const pair of msg?.comments || []) {
+        if (Array.isArray(pair) && pair[0] && pair[1] && !refMap.has(pair[1])) {
+          refMap.set(pair[1], pair[0]);
+        }
+      }
+    }
+    const rows = YTCT.commentRows(entry, refMap.size ? refMap : null);
+    for (const row of rows) {
+      if (row.comment?.id && row.ref && !refMap.has(row.comment.id)) {
+        refMap.set(row.comment.id, row.ref);
+      }
+    }
     const session = {
       entry: { ...entry, transcript: includeTranscript ? current.transcript : null },
-      meta, key: current.key, contextWindow, maxOutputTokens, commentRows: YTCT.commentRows(entry), images,
+      meta, key: current.key, contextWindow, maxOutputTokens, commentRows: rows, images,
     };
     await worker('mark-used', { key: current.key, pageId: current.pageId }).catch(() => {});
     signal.throwIfAborted();
@@ -3497,12 +3552,17 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
         const count = storedReplies[comment.id] || 0;
         if (count > 0) knownReplyCounts[comment.id] = count;
       }
+      const baseCommentBytes = typeof YTCT.compactCommentsByteSize === 'function'
+        ? YTCT.compactCommentsByteSize(snap.comments, snap.avatars)
+        : 0;
       await tab('collect', {
         refresh: true,
         knownIds,
         knownAllIds,
         knownReplyCounts,
         baselineCount: countBaseline(current.entry),
+        baseCommentCount: snap.comments.length,
+        baseCommentBytes,
       });
       return;
     }
@@ -3514,6 +3574,7 @@ async function collect(fresh = false, { autoRefresh = false } = {}) {
   } catch (error) {
     if (current === state) {
       current.lastCollectWasAuto = false;
+      current.pendingAutoRefreshTarget = 0;
       if (!autoRefresh) notice(error.message);
     }
   }
@@ -3542,42 +3603,143 @@ async function runFullDirectExport() {
   }
 }
 
-async function persistEntryToStore(current, entry) {
+async function persistEntryToStore(current, entry, options = {}) {
+  const registerMeta = {
+    ...(options.refresh ? { refresh: true } : {}),
+    ...(options.baseGeneration ? { baseGeneration: options.baseGeneration } : {}),
+    ...(options.baseSavedAt ? { baseSavedAt: options.baseSavedAt } : {}),
+    ...(options.baseExportedAt ? { baseExportedAt: options.baseExportedAt } : {}),
+  };
   if (hasIndexedDb()) {
     const { generation } = await putExportChunked(current.key, entry, {
       defer: true, tabId, pageId: current.pageId,
     });
     try {
-      const result = await worker('cache-register', { key: current.key, pageId: current.pageId, generation });
-      if (state === current && current.entry === entry) current.avatarKey = generation;
+      const result = await worker('cache-register', {
+        key: current.key, pageId: current.pageId, generation, ...registerMeta,
+      });
+      if (state === current && current.entry === entry) {
+        current.avatarKey = generation;
+        if (result?.saved) {
+          current.savedGeneration = result.generation || generation;
+          current.savedAt = result.savedAt || Date.now();
+        }
+      }
       return result;
     } catch (error) {
       await deleteExport(generation).catch(() => {});
       throw error;
     }
   }
-  return worker('write-cache', { key: current.key, pageId: current.pageId, entry });
+  const result = await worker('write-cache', { key: current.key, pageId: current.pageId, entry, ...registerMeta });
+  if (state === current && current.entry === entry && result?.saved && result.savedAt) {
+    current.savedAt = result.savedAt;
+  }
+  return result;
+}
+
+function buildMergedDeltaEntry(baseEntry, delta, mergedAvatars, { maxComments, maxCommentBytes }) {
+  const base = baseEntry.snapshot;
+  const updatedCounts = delta.updatedReplyCounts || {};
+  const existing = new Set((base.comments || []).map((comment) => comment.id));
+  const rawAdditions = [];
+  for (const raw of delta.comments || []) {
+    const comment = YTCT.unpackComment(raw);
+    if (!comment?.id || existing.has(comment.id)) continue;
+    existing.add(comment.id);
+    rawAdditions.push(comment);
+  }
+  let replyCountsChanged = false;
+  const updatedBase = (base.comments || []).map((comment) => {
+    const nextReplyCount = updatedCounts[comment.id];
+    if (nextReplyCount && nextReplyCount !== comment.replyCount) {
+      replyCountsChanged = true;
+      return { ...comment, replyCount: nextReplyCount };
+    }
+    return comment;
+  });
+
+  // Enforce the same compact size and count budgets as youtube.js so large collections stay refreshable.
+  const acceptedAdditions = [];
+  let hitLimit = false;
+  if (rawAdditions.length > 0) {
+    const baseAvatars = mergedAvatars ? { ...mergedAvatars } : Object.create(null);
+    let usedBytes = typeof YTCT.compactCommentsByteSize === 'function'
+      ? YTCT.compactCommentsByteSize(updatedBase, baseAvatars)
+      : 0;
+    const utf8 = new TextEncoder();
+    for (const addition of rawAdditions) {
+      if (updatedBase.length + acceptedAdditions.length >= maxComments) {
+        hitLimit = true;
+        break;
+      }
+      let addBytes = 0;
+      if (maxCommentBytes > 0) {
+        const cid = addition.authorChannelId || '';
+        const hadAvatar = !!(cid && Object.hasOwn(baseAvatars, cid));
+        const packed = YTCT.packComment(addition, baseAvatars);
+        if (packed) {
+          addBytes = utf8.encode(JSON.stringify(packed)).byteLength + 1;
+          if (cid && !hadAvatar && Object.hasOwn(baseAvatars, cid)) {
+            addBytes += utf8.encode(cid).byteLength + utf8.encode(baseAvatars[cid]).byteLength + 6;
+          }
+        }
+        if (usedBytes + addBytes > maxCommentBytes) {
+          hitLimit = true;
+          break;
+        }
+      }
+      usedBytes += addBytes;
+      acceptedAdditions.push(addition);
+    }
+  }
+
+  // Keep existing base comments at their original indices so [C1], [C2], ... stay stable across refreshes,
+  // while shifting base seq above new arrivals so Newest-first tie-breaks still surface new comments first.
+  const seqOffset = acceptedAdditions.length;
+  const shiftedBase = seqOffset > 0
+    ? updatedBase.map((comment) => (Number.isFinite(comment.seq) ? { ...comment, seq: comment.seq + seqOffset } : comment))
+    : updatedBase;
+  const comments = [...shiftedBase, ...acceptedAdditions];
+  const deltaComplete = delta.collection?.status === 'complete' && !delta.collection?.limitReached;
+  const deltaReported = Number(delta.reportedCount) || 0;
+  const mergedSnapshot = {
+    ...base,
+    metadata: delta.metadata?.title ? { ...base.metadata, ...delta.metadata } : base.metadata,
+    exportedAt: delta.exportedAt || new Date().toISOString(),
+    reportedCount: Math.max(
+      deltaComplete ? deltaReported : 0,
+      Number(base.reportedCount) || 0,
+      comments.length,
+    ),
+    collection: {
+      ...base.collection,
+      ...delta.collection,
+      status: deltaComplete && !hitLimit && base.collection?.status === 'complete' ? 'complete' : 'partial',
+      limitReached: !!base.collection?.limitReached || !!delta.collection?.limitReached || hitLimit,
+    },
+    stats: delta.stats || base.stats,
+    ...(mergedAvatars ? { avatars: mergedAvatars } : {}),
+    comments,
+  };
+  return {
+    mergedRaw: { ...baseEntry, snapshot: mergedSnapshot },
+    additions: acceptedAdditions,
+    replyCountsChanged,
+    deltaComplete,
+    hitLimit,
+  };
 }
 
 async function mergeDeltaEntry(current, delta) {
   if (state !== current || !current.entry?.snapshot || !delta) return;
   const wasAutoRefresh = !!current.lastCollectWasAuto;
   current.lastCollectWasAuto = false;
+  const pendingTarget = Number(current.pendingAutoRefreshTarget) || 0;
+  current.pendingAutoRefreshTarget = 0;
   const base = current.entry.snapshot;
   const maxComments = YTCT.maxCommentsForLimitMB(settings.commentSizeLimitMB);
-  const updatedCounts = delta.updatedReplyCounts || {};
-  const existing = new Set((base.comments || []).map((comment) => comment.id));
-  const additions = [];
-  for (const raw of delta.comments || []) {
-    const comment = YTCT.unpackComment(raw);
-    if (!comment?.id || existing.has(comment.id)) continue;
-    existing.add(comment.id);
-    additions.push(comment);
-  }
-  const updatedBase = (base.comments || []).map((comment) => {
-    const nextReplyCount = updatedCounts[comment.id];
-    return nextReplyCount ? { ...comment, replyCount: nextReplyCount } : comment;
-  });
+  const maxCommentBytes = YTCT.maxCommentBytesForLimitMB(settings.commentSizeLimitMB);
   let mergedAvatars = base.avatars ? { ...base.avatars } : null;
   if (!mergedAvatars && base.hasAvatars && hasIndexedDb()) {
     const storedAvatars = await getExportAvatars(current.avatarKey || current.key).catch(() => null);
@@ -3590,36 +3752,100 @@ async function mergeDeltaEntry(current, delta) {
       if (cid && val && !Object.hasOwn(mergedAvatars, cid)) mergedAvatars[cid] = val;
     }
   }
-  const comments = [...additions, ...updatedBase].slice(0, maxComments);
-  const mergedSnapshot = {
-    ...base,
-    metadata: delta.metadata?.title ? { ...base.metadata, ...delta.metadata } : base.metadata,
-    exportedAt: delta.exportedAt || new Date().toISOString(),
-    reportedCount: Math.max(
-      Number(delta.reportedCount) || 0,
-      Number(base.reportedCount) || 0,
-      Number(current.lastAutoRefreshLiveCount) || 0,
-      comments.length,
-    ),
-    collection: {
-      ...base.collection,
-      ...delta.collection,
-      status: delta.collection?.status === 'complete' && base.collection?.status === 'complete' ? 'complete' : 'partial',
-      limitReached: !!base.collection?.limitReached || !!delta.collection?.limitReached || comments.length >= maxComments,
-    },
-    stats: delta.stats || base.stats,
-    ...(mergedAvatars ? { avatars: mergedAvatars } : {}),
-    comments,
+  const { mergedRaw, additions, replyCountsChanged, deltaComplete, hitLimit } = buildMergedDeltaEntry(
+    current.entry,
+    delta,
+    mergedAvatars,
+    { maxComments, maxCommentBytes },
+  );
+
+  // Never downgrade a complete collection to partial on a failed refresh with no new data.
+  if (!deltaComplete && additions.length === 0 && !replyCountsChanged && base.collection?.status === 'complete') {
+    if (!wasAutoRefresh) notice(delta.collection?.reason || 'Refresh was incomplete.');
+    return;
+  }
+
+  // If a count-triggered auto-refresh returned no additions and reported fewer comments than the live count check,
+  // keep the existing baseline and pending new-comment indicator rather than faking completion at the higher count.
+  const deltaReported = Number(delta.reportedCount) || 0;
+  if (wasAutoRefresh && additions.length === 0 && !replyCountsChanged && pendingTarget > 0 && deltaReported < pendingTarget) {
+    const baseline = countBaseline(current.entry);
+    newCommentsCount = pendingTarget > baseline ? pendingTarget - baseline : 0;
+    updatePageHeader();
+    return;
+  }
+
+  const persistOptions = {
+    refresh: true,
+    baseGeneration: current.savedGeneration || '',
+    baseSavedAt: current.savedAt || 0,
+    baseExportedAt: base.exportedAt || '',
   };
-  const mergedRaw = { ...current.entry, snapshot: mergedSnapshot };
+
+  const rebaseIfStale = async (persistResult, preserveScroll, markNewComments) => {
+    if (!persistResult?.stale || state !== current || !hasIndexedDb()) return false;
+    const latestInfo = await worker('cache-check', { key: current.key, pageId: current.pageId, explicit: true }).catch(() => null);
+    if (state !== current || latestInfo?.location !== 'idb') return false;
+    const latestEntry = await loadEntryFromIdb(latestInfo.storageKey).catch(() => null);
+    if (state !== current || !latestEntry?.snapshot) return false;
+    let latestAvatars = latestEntry.snapshot.avatars ? { ...latestEntry.snapshot.avatars } : null;
+    if (!latestAvatars && latestEntry.snapshot.hasAvatars) {
+      const loadedAv = await getExportAvatars(latestInfo.storageKey).catch(() => null);
+      if (state !== current) return true;
+      if (loadedAv) latestAvatars = { ...loadedAv };
+    }
+    if (mergedAvatars) {
+      latestAvatars ||= Object.create(null);
+      for (const [cid, val] of Object.entries(mergedAvatars)) {
+        if (cid && val && !Object.hasOwn(latestAvatars, cid)) latestAvatars[cid] = val;
+      }
+    }
+    const rebased = buildMergedDeltaEntry(
+      latestEntry,
+      delta,
+      latestAvatars,
+      { maxComments, maxCommentBytes },
+    );
+    const hasNewForSaved = rebased.additions.length > 0 || rebased.replyCountsChanged;
+    if (hasNewForSaved) {
+      await receiveEntry(current, rebased.mergedRaw, {
+        preserveScroll,
+        markNewComments,
+        persistOptions: {
+          refresh: true,
+          baseGeneration: latestInfo.generation || '',
+          baseSavedAt: latestInfo.savedAt || 0,
+          baseExportedAt: latestEntry.snapshot.exportedAt || '',
+        },
+      });
+    } else {
+      if (persistResult.ephemeral && persistResult.storageKey) {
+        await deleteExport(persistResult.storageKey).catch(() => {});
+      }
+      adoptEntry(latestEntry, {
+        checkNow: false,
+        preserveScroll,
+        markNewComments: false,
+        lazyAvatarsKey: latestInfo.storageKey,
+        savedGeneration: latestInfo.generation || '',
+        savedAt: latestInfo.savedAt || 0,
+      });
+    }
+    return true;
+  };
+
   newCommentsCount = 0;
+  let persistResult = null;
   if (additions.length > 0) {
     const preserveScroll = wasAutoRefresh || viewer.list.scrollTop > 24;
     const markNewComments = wasAutoRefresh || viewer.list.scrollTop > 24;
-    await receiveEntry(current, mergedRaw, { preserveScroll, markNewComments });
-    if (state === current && current.entry.snapshot.collection.status === 'partial') {
+    persistResult = await receiveEntry(current, mergedRaw, { preserveScroll, markNewComments, persistOptions });
+    if (state !== current) return;
+    await rebaseIfStale(persistResult, preserveScroll, markNewComments);
+    if (state !== current) return;
+    if (current.entry.snapshot.collection.status === 'partial') {
       notice(current.entry.snapshot.collection.reason || 'Refresh was incomplete.');
-    } else if (state === current) {
+    } else {
       showToast(additions.length === 1 ? 'Added 1 new comment.' : 'Added ' + additions.length.toLocaleString() + ' new comments.');
     }
   } else {
@@ -3628,19 +3854,32 @@ async function mergeDeltaEntry(current, delta) {
     current.entry = normalized;
     updatePageHeader();
     startCountPolling(current, false);
-    await persistEntryToStore(current, normalized);
+    persistResult = await persistEntryToStore(current, normalized, persistOptions);
     if (state !== current) return;
-    if (normalized.snapshot.collection.status === 'partial') notice(normalized.snapshot.collection.reason || 'Refresh was incomplete.');
-    else if (!wasAutoRefresh) showToast('No new comments found.');
+    const rebased = await rebaseIfStale(persistResult, true, false);
+    if (state !== current) return;
+    if (!rebased) {
+      if (normalized.snapshot.collection.status === 'partial') notice(normalized.snapshot.collection.reason || 'Refresh was incomplete.');
+      else if (!wasAutoRefresh) showToast('No new comments found.');
+    } else if (!wasAutoRefresh) {
+      showToast('No new comments found.');
+    }
+  }
+  if (state === current && deltaComplete && !hitLimit && (additions.length > 0 || deltaReported >= pendingTarget)) {
+    const achieved = Math.max(pendingTarget, deltaReported, current.entry?.snapshot?.comments?.length || 0);
+    if (achieved > 0) {
+      current.lastAutoRefreshLiveCount = Math.max(Number(current.lastAutoRefreshLiveCount) || 0, achieved);
+    }
   }
 }
 
-async function receiveEntry(current, raw, { preserveScroll = false, markNewComments = false } = {}) {
+async function receiveEntry(current, raw, { preserveScroll = false, markNewComments = false, persistOptions = {} } = {}) {
   const entry = normalizeEntry(current.key, raw, { maxLimitMB: settings.commentSizeLimitMB });
-  if (state !== current) return;
+  if (state !== current) return null;
   adoptEntry(entry, { preserveScroll, markNewComments, lazyAvatarsKey: hasIndexedDb() ? current.key : '' });
-  const result = await persistEntryToStore(current, entry);
+  const result = await persistEntryToStore(current, entry, persistOptions);
   if (result?.reason && state === current) notice(result.reason);
+  return result;
 }
 
 async function loadSavedExport() {
@@ -3658,7 +3897,12 @@ async function loadSavedExport() {
     }
     if (state !== current) return;
     if (!entry) return settingsError('There is no saved export for this source.');
-    adoptEntry(entry, { checkNow: true, lazyAvatarsKey: cacheInfo.storageKey || '' });
+    adoptEntry(entry, {
+      checkNow: true,
+      lazyAvatarsKey: cacheInfo.storageKey || '',
+      savedGeneration: !cacheInfo.ephemeral ? (cacheInfo.generation || '') : '',
+      savedAt: !cacheInfo.ephemeral ? (cacheInfo.savedAt || 0) : 0,
+    });
     await worker('mark-used', identity);
     closeSettings();
   } catch (error) { settingsError(error.message); }
@@ -5157,6 +5401,14 @@ const askMax = () => {
   return Math.max(ASK_MIN, window.innerHeight - reservedHeightOutsideAsk());
 };
 
+function syncOverlayInset() {
+  const stage = byId('feed-stage');
+  const stack = byId('ask-overlay-stack');
+  if (!stage || !stack) return;
+  const height = Math.max(0, Math.ceil(stack.getBoundingClientRect().height || 0));
+  stage.style.setProperty('--overlay-inset', height + 'px');
+}
+
 function setAskHeight(height, persist = false, updatePreferred = true) {
   const max = askMax();
   const clamped = Math.round(Math.min(max, Math.max(ASK_MIN, Number(height) || ASK_MIN)));
@@ -5168,6 +5420,7 @@ function setAskHeight(height, persist = false, updatePreferred = true) {
   if (persist) {
     try { localStorage.setItem('ytct-ask-height', String(preferredAskHeight)); } catch { }
   }
+  syncOverlayInset();
   return askHeight;
 }
 
@@ -5181,6 +5434,17 @@ try {
   if (Number.isFinite(stored) && stored > 0) preferredAskHeight = stored;
 } catch { }
 setAskHeight(preferredAskHeight, false, false);
+if (typeof ResizeObserver === 'function') {
+  const overlayStack = byId('ask-overlay-stack');
+  if (overlayStack) {
+    const overlayObserver = new ResizeObserver(() => {
+      syncOverlayInset();
+      viewer?.updateNewScrollbarMarkers?.();
+    });
+    overlayObserver.observe(overlayStack);
+  }
+}
+syncOverlayInset();
 
 askHandle.addEventListener('pointerdown', (event) => {
   if (event.button !== 0) return;
@@ -5209,6 +5473,7 @@ window.addEventListener('resize', () => {
   resizeAskInput();
   resizeSearchInput();
   clampAskPanel();
+  syncOverlayInset();
   if (llmModelMenuOpen) positionModelMenuFallback();
 });
 
@@ -5294,6 +5559,7 @@ for (const item of viewMenuEl?.querySelectorAll('[data-view-mode]') || []) {
     userChangedViewMode = true;
     viewer.setViewMode(item.dataset.viewMode);
     syncPreferredSortToTab();
+    refreshActiveRegexSearch();
     updateFeedToolsUi();
     viewMenuBtn?.focus();
     if (settings.autoRefreshEnabled && state?.entry && !state.entry.streaming) {

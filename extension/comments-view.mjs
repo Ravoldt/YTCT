@@ -1373,7 +1373,25 @@ export class CommentsView {
     this.filter();
   }
 
-  setSearchState(partial = {}) {
+  setSearchState(partial = {}, { preserveScroll = false, markNewComments = false, markScrollbarMarkers = null } = {}) {
+    const keepPosition = !!preserveScroll && !!this.entry && this.records.length > 0;
+    const prevVisibleIds = keepPosition ? new Set(visibleRootIds(this.visible)) : null;
+    let anchorId = null;
+    let anchorBeforeTop = null;
+    if (keepPosition) {
+      this.markVisibleAsSeen({ scheduleNewClear: false });
+      const listRect = this.list.getBoundingClientRect();
+      const visibleBottom = this.getVisibleBottom(listRect);
+      for (const [id, row] of this.nodes.entries()) {
+        if (row.record?.parent) continue;
+        const rect = row.element.getBoundingClientRect();
+        if (rect && rect.height > 0 && rect.bottom > listRect.top + 4 && rect.top < visibleBottom) {
+          anchorId = id;
+          anchorBeforeTop = rect.top;
+          break;
+        }
+      }
+    }
     if ('query' in partial) this.query = String(partial.query || '').trim();
     if ('searchMode' in partial) this.searchMode = partial.searchMode;
     if ('isRegex' in partial) this.isRegex = !!partial.isRegex;
@@ -1383,7 +1401,30 @@ export class CommentsView {
     if ('regexHitIds' in partial) this.regexHitIds = partial.regexHitIds;
     if ('semanticScores' in partial) this.semanticScores = partial.semanticScores;
     if (this.query) this.setFollow(false);
-    this.filter();
+    const hasAnchor = !!(anchorId && anchorBeforeTop !== null);
+    const shouldMarkNew = keepPosition && !!markNewComments && !this.isStreaming;
+    const shouldMarkScrollbar = markScrollbarMarkers !== null ? !!markScrollbarMarkers : shouldMarkNew;
+    this.filter({
+      preserveScroll: keepPosition,
+      anchorId,
+      markNewComments: shouldMarkNew,
+      markScrollbarMarkers: shouldMarkScrollbar,
+      prevVisibleIds,
+      skipSeenMark: hasAnchor,
+    });
+    if (hasAnchor) {
+      const afterEl = this.nodes.get(anchorId)?.element;
+      if (afterEl) {
+        const delta = afterEl.getBoundingClientRect().top - anchorBeforeTop;
+        if (Math.abs(delta) >= 1) {
+          this.holdScroll();
+          this.list.scrollTop = Math.max(0, this.list.scrollTop + delta);
+          this.expectedScrollTop = this.list.scrollTop;
+        }
+      }
+      this.markVisibleAsSeen();
+      this.updateNewScrollbarMarkers();
+    }
   }
 
   getCandidateRecords() {
@@ -1769,8 +1810,8 @@ export class CommentsView {
     }
     const root = this.owners.get(id);
     const threadsOf = (item) => (item.kind === 'stack' ? item.threads : [item.thread]);
-    let index = this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
-    if (index < 0 && citation) {
+    const findIndex = () => this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
+    const clearNarrowing = () => {
       this.timestampOnly.checked = false;
       this.query = '';
       this.isRegex = false;
@@ -1779,31 +1820,59 @@ export class CommentsView {
       this.semanticScores = null;
       this.updatePlayhead();
       this.filter();
-      index = this.visible.findIndex((item) => threadsOf(item).some((thread) => thread.root.id === root));
+    };
+    let index = findIndex();
+    if (index < 0 && citation) {
+      clearNarrowing();
+      index = findIndex();
     }
     if (index < 0) return false;
-    if (citation) this.setFocusedComment(id);
-    const item = this.visible[index];
     const lookAhead = !citation && this.timestampOnly.checked && this.following;
-    let needsRender = false;
-    if (citation && item.kind === 'stack' && item.threads[0].root.id !== root && !this.expandedStacks.has(item.key)) {
-      // Reveal a cited comment hidden inside a timestamp stack.
-      this.expandedStacks.add(item.key);
-      needsRender = true;
+    const renderAt = (targetIndex) => {
+      const item = this.visible[targetIndex];
+      const matchThread = item ? threadsOf(item).find((thread) => thread.root.id === root) : null;
+      let needsRender = false;
+      if (citation && item.kind === 'stack' && item.threads[0].root.id !== root && !this.expandedStacks.has(item.key)) {
+        // Reveal a cited comment hidden inside a timestamp stack.
+        this.expandedStacks.add(item.key);
+        needsRender = true;
+      }
+      if (id !== root && matchThread) {
+        const hasActive = !!this.query || countActiveFilters(this.filters) > 0 || this.timestampOnly.checked;
+        const inFilteredReplies = matchThread.replies.some((reply) => reply.id === id);
+        if (!inFilteredReplies) {
+          if (citation && hasActive && (matchThread.allReplies || []).some((reply) => reply.id === id)) {
+            this.fullThreads.add(root);
+            needsRender = true;
+          } else if (!citation) {
+            return false;
+          }
+        }
+      }
+      if (targetIndex < this.first || targetIndex >= this.last) {
+        this.first = Math.max(0, targetIndex - 8);
+        this.last = Math.min(this.visible.length, Math.max(this.first + PAGE_SIZE, targetIndex + 4));
+        this.jumpReply = id === root ? null : id;
+        this.render(false);
+      } else if (needsRender || (id !== root && !this.nodes.has(id)) || citation) {
+        this.jumpReply = id === root ? null : id;
+        this.render();
+      } else if (lookAhead && targetIndex >= this.last - 2 && this.last < this.visible.length) {
+        this.loadMoreBottom(PAGE_SIZE);
+      }
+      return true;
+    };
+    if (!renderAt(index)) return false;
+    if (!this.nodes.has(id) && citation) {
+      clearNarrowing();
+      index = findIndex();
+      if (index < 0 || !renderAt(index)) return false;
     }
-    if (index < this.first || index >= this.last) {
-      this.first = Math.max(0, index - 8);
-      this.last = Math.min(this.visible.length, Math.max(this.first + PAGE_SIZE, index + 4));
-      this.jumpReply = id === root ? null : id;
-      this.render(false);
-    } else if (needsRender || (id !== root && !this.nodes.has(id)) || citation) {
-      this.jumpReply = id === root ? null : id;
-      this.render();
-    } else if (lookAhead && index >= this.last - 2 && this.last < this.visible.length) {
-      this.loadMoreBottom(PAGE_SIZE);
-    }
+    const targetEl = this.nodes.get(id)?.element;
+    if (!targetEl) return false;
+    if (citation) this.setFocusedComment(id);
     this.updateMarks();
-    this.scrollTo(this.nodes.get(id)?.element, { lookAhead });
+    this.scrollTo(targetEl, { lookAhead });
     return true;
   }
 

@@ -96,6 +96,7 @@
       collectedTotal: 0,
       collectedTops: 0,
       collectedReplies: 0,
+      baseCommentCount: 0,
       commentBytes: 0,
       limitReached: false,
       queue: [],
@@ -123,6 +124,7 @@
       switchedFromTop: false,
       skipInitialTopPage: false,
       deferredNewestOpt: null,
+      detectedSortOpts: null,
       fallbackNewestToken: null,
       fallbackNewestUsed: false,
       reported: 0,
@@ -266,8 +268,8 @@
             });
           // Replies opened by the page lack a trusted parent. The crawler follows the thread's token.
           if (!isTopPage) return;
-          // Avoid injecting stale page-load tokens once a full collection has finished or switched to reply phase.
-          if (state.result.status === 'complete' || state.phase === 'replies') return;
+          // Avoid injecting stale page-load tokens once a full collection has finished, switched to reply phase, or is running an incremental refresh.
+          if (state.result.status === 'complete' || state.phase === 'replies' || state.incremental) return;
           ingest(json, null, endpointFromUrl(url), true, items);
           updateProgressUI();
         }).catch(() => {});
@@ -459,7 +461,7 @@
       }
 
       const bytes = encoder.encode(JSON.stringify(compact)).byteLength + 1 + avatarBytes;
-      if (state.comments.size >= state.maxComments || state.commentBytes + bytes > state.limitBytes) {
+      if (state.baseCommentCount + state.comments.size >= state.maxComments || state.commentBytes + bytes > state.limitBytes) {
         state.limitReached = true;
         break;
       }
@@ -799,7 +801,7 @@
       ? watchResponseFor(id) || pageWin.ytInitialData : watchResponseFor(id);
     const endpoint = defaultEndpoint();
     const tokens = extractCommentTokensFromData(data, endpoint);
-    if (tokens.length && !savedSeedToken) savedSeedToken = tokens[0];
+    if (tokens.length && !savedSeedToken) savedSeedToken = { ...tokens[0], fromLive: false, fetchedAt: 0 };
     return { tokens, data, endpoint };
   }
 
@@ -820,8 +822,9 @@
     if (!parentId) {
       const headerCount = extractHeaderCount(data);
       if (headerCount > 0) state.reported = headerCount;
+      const detected = detectSort(data, ep);
+      if (detected) state.detectedSortOpts = detected;
       if (!state.sortRequested) {
-        const detected = detectSort(data, ep);
         if (detected) applySortSwitch(detected, { fromPageResponse: true });
         else if (state.deferredNewestOpt) applySortSwitch([state.deferredNewestOpt], { fromPageResponse: true });
       }
@@ -904,7 +907,13 @@
       pushToken(token.token, token.parent, token.endpoint);
       count++;
     }
-    if (!state.sortRequested && data) applySortSwitch(detectSort(data, endpoint));
+    if (data) {
+      const headerCount = extractHeaderCount(data);
+      if (headerCount > 0) state.reported = headerCount;
+      const detected = detectSort(data, endpoint);
+      if (detected) state.detectedSortOpts = detected;
+      if (!state.sortRequested && detected) applySortSwitch(detected);
+    }
     return count;
   }
 
@@ -928,7 +937,7 @@
         if (sourceKey() !== key) return { count: 0 };
         const freshTokens = extractCommentTokensFromData(data, 'next');
         if (freshTokens.length) {
-          savedSeedToken = freshTokens[0];
+          savedSeedToken = { ...freshTokens[0], fromLive: true, fetchedAt: Date.now() };
           try {
             const headerData = await fetchPage(cfg, freshTokens[0].token, freshTokens[0].endpoint, signal);
             if (sourceKey() !== key) return { count: 0 };
@@ -947,7 +956,7 @@
           if (sourceKey() !== key) return { count: 0 };
           const freshTokens = extractCommentTokensFromData(data, 'browse');
           if (freshTokens.length) {
-            savedSeedToken = freshTokens[0];
+            savedSeedToken = { ...freshTokens[0], fromLive: true, fetchedAt: Date.now() };
             try {
               const headerData = await fetchPage(cfg, freshTokens[0].token, freshTokens[0].endpoint, signal);
               if (sourceKey() !== key) return { count: 0 };
@@ -1190,7 +1199,7 @@
     state.result = { status: 'running', reason: 'collection in progress' };
     state.statusText = 'starting…';
     resetMetadata();
-    state.reported = readReportedCount();
+    state.reported = state.incremental ? 0 : (readReportedCount() || state.reported);
     state.maxRequests = computeBudget(state.reported);
 
     let entry = null;
@@ -1198,72 +1207,111 @@
     let idle = 0;
     let commentsDisabled = false;
     let confirmedZero = false;
+    async function seedFromLiveEndpoint(cfg) {
+      if (collectionSource.startsWith('video:')) {
+        const freshData = await youtubePost(cfg, 'next', { videoId: collectionSource.slice(6) }, signal);
+        if (!isCurrentCollection(job)) return { attempted: true, aborted: true };
+        if (detectCommentsDisabled(freshData)) commentsDisabled = true;
+        const headerCount = extractHeaderCount(freshData);
+        if (headerCount > 0) state.reported = headerCount;
+        const freshTokens = extractCommentTokensFromData(freshData, 'next');
+        if (freshTokens.length) {
+          savedSeedToken = { ...freshTokens[0], fromLive: true, fetchedAt: Date.now() };
+          for (const token of freshTokens) pushToken(token.token, token.parent, token.endpoint);
+          const detected = detectSort(freshData, 'next');
+          if (detected) state.detectedSortOpts = detected;
+          if (!state.sortRequested && detected) applySortSwitch(detected);
+        } else if (!commentsDisabled && headerCount === 0) {
+          confirmedZero = true;
+        }
+        return { attempted: true, aborted: false };
+      }
+      if (collectionSource.startsWith('post:')) {
+        const browseEp = findPostBrowseEndpoint();
+        if (!browseEp) return { attempted: false, aborted: false };
+        const freshData = await youtubePost(cfg, 'browse', browseEp, signal);
+        if (!isCurrentCollection(job)) return { attempted: true, aborted: true };
+        if (detectCommentsDisabled(freshData)) commentsDisabled = true;
+        const headerCount = extractHeaderCount(freshData);
+        if (headerCount > 0) state.reported = headerCount;
+        const freshTokens = extractCommentTokensFromData(freshData, 'browse');
+        if (freshTokens.length) {
+          savedSeedToken = { ...freshTokens[0], fromLive: true, fetchedAt: Date.now() };
+          for (const token of freshTokens) pushToken(token.token, token.parent, token.endpoint);
+          const detected = detectSort(freshData, 'browse');
+          if (detected) state.detectedSortOpts = detected;
+          if (!state.sortRequested && detected) applySortSwitch(detected);
+        } else if (!commentsDisabled && headerCount === 0) {
+          confirmedZero = true;
+        }
+        return { attempted: true, aborted: false };
+      }
+      return { attempted: false, aborted: false };
+    }
     try {
       const cfg = getConfig();
       if (!cfg) throw new Error('could not read ytcfg — reload the page');
 
-      // Seed tokens without scrolling the YouTube page whenever initial data or a cached seed is available.
-      const initial = findInitialSeedTokens();
-      if (initial.data && detectCommentsDisabled(initial.data)) commentsDisabled = true;
-      if (!state.queue.length) seedFromInitialData();
-      if (!state.queue.length && savedSeedToken) {
-        pushToken(savedSeedToken.token, savedSeedToken.parent, savedSeedToken.endpoint);
-      }
-      if (!state.queue.length && collectionSource.startsWith('video:')) {
+      const hasRecentLiveSeed = () => !!savedSeedToken?.fromLive && Date.now() - (savedSeedToken.fetchedAt || 0) < 120000;
+      if (state.incremental) {
+        // Incremental refresh must never reuse stale page-load ytInitialData tokens when live tokens can be fetched.
+        let liveError = null;
+        let liveOutcome = { attempted: false, aborted: false };
         try {
-          const freshData = await youtubePost(cfg, 'next', { videoId: collectionSource.slice(6) }, signal);
-          if (!isCurrentCollection(job)) return;
-          if (detectCommentsDisabled(freshData)) commentsDisabled = true;
-          const headerCount = extractHeaderCount(freshData);
-          if (headerCount > 0) state.reported = headerCount;
-          const freshTokens = extractCommentTokensFromData(freshData, 'next');
-          if (freshTokens.length) {
-            savedSeedToken = freshTokens[0];
-            for (const token of freshTokens) pushToken(token.token, token.parent, token.endpoint);
-            if (!state.sortRequested) applySortSwitch(detectSort(freshData, 'next'));
-          } else if (!commentsDisabled && headerCount === 0) {
-            confirmedZero = true;
-          }
+          liveOutcome = await seedFromLiveEndpoint(cfg);
+          if (liveOutcome.aborted) return;
         } catch (error) {
           signal.throwIfAborted();
+          liveError = error;
         }
-      }
-      if (!state.queue.length && collectionSource.startsWith('post:')) {
-        const browseEp = findPostBrowseEndpoint();
-        if (browseEp) {
+        if (!state.queue.length && !commentsDisabled && !confirmedZero && hasRecentLiveSeed()) {
+          pushToken(savedSeedToken.token, savedSeedToken.parent, savedSeedToken.endpoint);
+        }
+        if (!state.queue.length && !commentsDisabled && !confirmedZero && !liveOutcome.attempted) {
+          seedFromInitialData();
+          if (!state.queue.length && savedSeedToken) {
+            pushToken(savedSeedToken.token, savedSeedToken.parent, savedSeedToken.endpoint);
+          }
+        }
+        if (!state.queue.length && !commentsDisabled && !confirmedZero && liveError) {
+          throw liveError;
+        }
+      } else {
+        // Seed tokens without scrolling the YouTube page whenever initial data or a cached seed is available.
+        const initial = findInitialSeedTokens();
+        if (initial.data && detectCommentsDisabled(initial.data)) commentsDisabled = true;
+        if (!state.queue.length && savedSeedToken?.fromLive) {
+          pushToken(savedSeedToken.token, savedSeedToken.parent, savedSeedToken.endpoint);
+        }
+        if (!state.queue.length) seedFromInitialData();
+        if (!state.queue.length && savedSeedToken) {
+          pushToken(savedSeedToken.token, savedSeedToken.parent, savedSeedToken.endpoint);
+        }
+        if (!state.queue.length) {
           try {
-            const freshData = await youtubePost(cfg, 'browse', browseEp, signal);
-            if (!isCurrentCollection(job)) return;
-            if (detectCommentsDisabled(freshData)) commentsDisabled = true;
-            const freshTokens = extractCommentTokensFromData(freshData, 'browse');
-            if (freshTokens.length) {
-              savedSeedToken = freshTokens[0];
-              for (const token of freshTokens) pushToken(token.token, token.parent, token.endpoint);
-              if (!state.sortRequested) applySortSwitch(detectSort(freshData, 'browse'));
-            } else if (!commentsDisabled && extractHeaderCount(freshData) === 0) {
-              confirmedZero = true;
-            }
+            const liveOutcome = await seedFromLiveEndpoint(cfg);
+            if (liveOutcome.aborted) return;
           } catch (error) {
             signal.throwIfAborted();
           }
         }
-      }
-      if (!job.background && !commentsDisabled && !state.queue.length && !state.comments.size) {
-        const section = document.querySelector('ytd-comment-section-renderer, #comments');
-        if (section) section.scrollIntoView({ block: 'center' });
-        else window.scrollTo(0, document.body.scrollHeight);
-        await sleep(2200, signal);
-        if (!isCurrentCollection(job)) return;
-        if (!state.queue.length) {
-          window.scrollBy(0, 600);
-          await sleep(2000, signal);
+        if (!job.background && !commentsDisabled && !state.queue.length && !state.comments.size) {
+          const section = document.querySelector('ytd-comment-section-renderer, #comments');
+          if (section) section.scrollIntoView({ block: 'center' });
+          else window.scrollTo(0, document.body.scrollHeight);
+          await sleep(2200, signal);
+          if (!isCurrentCollection(job)) return;
+          if (!state.queue.length) {
+            window.scrollBy(0, 600);
+            await sleep(2000, signal);
+          }
+          if (!state.queue.length) seedFromInitialData();
         }
-        if (!state.queue.length) seedFromInitialData();
       }
 
       if (!isCurrentCollection(job)) return;
       if (!state.queue.length && !state.priorityQueue.length) {
-        if (commentsDisabled || confirmedZero || (state.reported === 0 && !state.comments.size)) {
+        if (commentsDisabled || confirmedZero || (!state.incremental && state.reported === 0 && !state.comments.size)) {
           state.phase = 'idle';
           state.running = false;
           state.result = {
@@ -1275,7 +1323,9 @@
           updateProgressUI(true);
           return state.result;
         }
-        throw new Error('no comment tokens found — scroll to the comments, then retry');
+        throw new Error(state.incremental
+          ? 'no fresh comment tokens found — reload or retry'
+          : 'no comment tokens found — scroll to the comments, then retry');
       }
 
       // Collect top-level comments then replies. If oversized Top-comments sort exhausts early
@@ -2405,8 +2455,31 @@
       const oversizedCollectSort = message.oversizedCollectSort === 'newest' ? 'newest' : 'top';
       const preferredSort = message.preferredSort === 'newest' ? 'newest' : 'top';
       if (!activeCollection) {
-        if (message.fresh === true || incremental || state.comments.size === 0) {
+        const idlePrefsMismatch = state.result.status === 'idle' && (
+          state.limitMB !== limitMB
+          || state.oversizedCollectSort !== oversizedCollectSort
+          || state.preferredSort !== preferredSort
+        );
+        if (message.fresh === true || incremental || state.comments.size === 0 || idlePrefsMismatch) {
+          const reuseIdleOpts = !message.fresh && !incremental && state.result.status === 'idle' ? state.detectedSortOpts : null;
+          const reuseIdleReported = !message.fresh && !incremental && state.result.status === 'idle' ? state.reported : 0;
           Object.assign(state, createCollectionState({ limitMB, oversizedCollectSort, preferredSort }));
+          if (reuseIdleReported > 0) state.reported = reuseIdleReported;
+          if (reuseIdleOpts) {
+            state.detectedSortOpts = reuseIdleOpts;
+            const exceedsCap = state.reported > 0 && state.oversizedThreshold > 0 && state.reported > state.oversizedThreshold;
+            const wantTop = exceedsCap && state.oversizedCollectSort !== 'newest';
+            const topOpt = reuseIdleOpts.find((o) => /top/i.test(o.title)) || reuseIdleOpts[0];
+            const newestOpt = reuseIdleOpts.find((o) => /new/i.test(o.title)) || null;
+            const wantFirstPageNewest = state.preferredSort === 'newest';
+            if (wantTop && wantFirstPageNewest && newestOpt && topOpt && newestOpt.token !== topOpt.token) {
+              applySortSwitch(reuseIdleOpts, { fromPageResponse: true });
+            } else if (!wantTop && wantFirstPageNewest && newestOpt && !newestOpt.selected) {
+              applySortSwitch(reuseIdleOpts, { fromPageResponse: true });
+            } else if (wantTop && !wantFirstPageNewest && topOpt && !topOpt.selected) {
+              applySortSwitch(reuseIdleOpts, { fromPageResponse: true });
+            }
+          }
           if (incremental) {
             const maxIds = state.maxComments;
             state.incremental = true;
@@ -2422,6 +2495,10 @@
             }
             const baseline = Math.floor(Number(message.baselineCount));
             state.baselineCount = Number.isFinite(baseline) && baseline > 0 ? baseline : state.knownAllIds.size;
+            const baseCount = Math.max(0, Math.floor(Number(message.baseCommentCount) || 0));
+            const baseBytes = Math.max(0, Math.floor(Number(message.baseCommentBytes) || 0));
+            state.baseCommentCount = Math.min(baseCount, state.maxComments);
+            state.commentBytes = Math.min(baseBytes, state.limitBytes);
             state.updatedReplyCounts = Object.create(null);
           }
           resetMetadata();

@@ -493,7 +493,7 @@
     }, delayMs);
   }
 
-  function collect(current, { background = false, fresh = false, refresh = false, preferredSort = '', knownIds = null, knownAllIds = null, knownReplyCounts = null, baselineCount = 0 } = {}) {
+  function collect(current, { background = false, fresh = false, refresh = false, preferredSort = '', knownIds = null, knownAllIds = null, knownReplyCounts = null, baselineCount = 0, baseCommentCount = 0, baseCommentBytes = 0 } = {}) {
     if (current.job) return current.job;
     if (!background) {
       current.stopped = false;
@@ -515,6 +515,7 @@
       const { result, incremental, transferId, meta } = await page('collect', current, {
         background, fresh, refresh, preferredSort: resolvedPreferredSort,
         knownIds, knownAllIds, knownReplyCounts, baselineCount,
+        baseCommentCount, baseCommentBytes,
         commentSizeLimitMB, oversizedCollectSort,
       });
       const transfer = transferId ? pendingTransfers.get(transferId) : null;
@@ -588,6 +589,9 @@
         key: current.key,
         pageId: current.pageId,
         exportedAt: meta.exportedAt || '',
+        generation: fin.generation || '',
+        savedAt: fin.savedAt || 0,
+        saved: fin.saved === true,
         notice: current.notice || fin?.reason || '',
       });
       return { storedInIdb: true, exportedAt: meta.exportedAt || '', bytes: fin?.bytes || 0 };
@@ -1573,6 +1577,8 @@
             knownAllIds: Array.isArray(message.knownAllIds) ? message.knownAllIds : null,
             knownReplyCounts: message.knownReplyCounts && typeof message.knownReplyCounts === 'object' ? message.knownReplyCounts : null,
             baselineCount: Number(message.baselineCount) || 0,
+            baseCommentCount: Math.max(0, Math.floor(Number(message.baseCommentCount) || 0)),
+            baseCommentBytes: Math.max(0, Math.floor(Number(message.baseCommentBytes) || 0)),
           });
         }
         if (message.action === 'stop') {
