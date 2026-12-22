@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#101418" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)">
+  <title>YTCT Remote</title>
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/shared/common.js"></script>
+  <script defer src="/shared/vendor/markdown-it.min.js"></script>
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="settings" viewBox="0 0 24 24"><path d="M3 6h4m4 0h10M3 18h10m4 0h4M9 4v4m6 8v4"/><circle cx="9" cy="6" r="2.5"/><circle cx="15" cy="18" r="2.5"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
+    <symbol id="chain" viewBox="0 0 24 24"><path d="M10 14l4-4m-3-3 3-3a4.24 4.24 0 0 1 6 6l-3 3m-4 4-3 3a4.24 4.24 0 0 1-6-6l3-3"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="out" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14M9 5H4v15h15v-5"/></symbol>
+  </svg>
+  <main>
+    <header class="bar">
+      <button class="icon" id="home" aria-label="All conversations" hidden><svg><use href="#back"/></svg></button>
+      <h1><img width="31" height="31" src="/icon-192.png" alt="">YTCT</h1>
+      <span id="connection" role="status">Connecting…</span>
+      <button class="icon" id="prefs" aria-label="Settings" hidden><svg><use href="#settings"/></svg></button>
+    </header>
+    <div id="problem" role="alert" hidden></div>
+    <section id="pair" hidden>
+      <h2>Connect to your PC</h2>
+      <p>Scan the QR code on your PC or enter the one-time phone code from the pairing page.</p>
+      <form id="pairForm">
+        <label for="pin">Phone code</label>
+        <input id="pin" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8 digits" autocomplete="one-time-code" required>
+        <button class="primary">Pair phone</button>
+      </form>
+      <details><summary>Where is the code?</summary><p>On the PC, open YTCT → Settings → General → Mobile access. Select <strong>Open pairing codes and phone QR</strong>.</p></details>
+    </section>
+    <section id="library" hidden>
+      <h2>Ask about a video</h2>
+      <form id="linkForm" class="line">
+        <svg aria-hidden="true"><use href="#chain"/></svg>
+        <input id="url" aria-label="YouTube link" inputmode="url" required placeholder="Paste a YouTube link" autocomplete="off">
+        <button class="primary">Open</button>
+      </form>
+      <p class="hint" id="installHint">Install in Chrome to share directly from YouTube.</p>
+      <p class="hint" id="connectHelp" hidden>To ask a question, open the PC browser and connect a profile in YTCT → Settings → General → Mobile access.</p>
+      <h3>Conversations</h3>
+      <ul id="recent"></ul>
+      <p id="empty" class="hint">Your questions and cited comments will appear here.</p>
+    </section>
+    <section id="conversation" hidden>
+      <div id="media">
+        <button id="watch" aria-label="Play video here">
+          <img id="poster" alt="" referrerpolicy="no-referrer">
+          <svg viewBox="0 0 64 48"><rect x="1" y="1" width="62" height="46" rx="14"/><path d="M26 14v20l17-10z"/></svg>
+        </button>
+      </div>
+      <div id="sourceBar">
+        <a target="_blank" rel="noopener noreferrer" id="title"></a>
+        <button id="collapse" class="plain">Hide video</button>
+      </div>
+      <div class="sheet">
+        <div class="statusRow">
+          <span id="status" role="status"></span>
+          <button class="plain" id="stop" hidden>Stop</button>
+        </div>
+        <div id="notes" hidden></div>
+        <div id="turns"></div>
+        <form id="ask">
+          <div id="quick"></div>
+          <div class="composer">
+            <textarea id="question" maxlength="12000" placeholder="Ask about the comments…" aria-label="Question" rows="2" required></textarea>
+            <button class="primary icon" id="send" aria-label="Send question"><svg><use href="#arrow"/></svg></button>
+          </div>
+          <div class="choices">
+            <select id="profile" aria-label="LLM profile"></select>
+            <label class="toggle"><input id="captions" type="checkbox" role="switch">Transcript</label>
+          </div>
+          <small id="profileNote" hidden></small>
+        </form>
+      </div>
+    </section>
+  </main>
+  <dialog id="preferences" aria-labelledby="prefTitle" closedby="any">
+    <header><h1 id="prefTitle">Settings</h1><form method="dialog"><button class="icon" aria-label="Close settings"><svg><use href="#x"/></svg></button></form></header>
+    <label class="setting">LLM profile<select id="defaultProfile"></select></label>
+    <small id="destination"></small>
+    <label class="setting">Include transcript<input id="defaultCaptions" type="checkbox" role="switch"></label>
+    <label class="setting">Answer notifications<input id="push" type="checkbox" role="switch"></label>
+    <small id="pushHint">Only a completion alert goes through your browser’s push service.</small>
+    <label class="setting">Keep mobile chats<select id="days"><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="0">Until deleted</option></select></label>
+    <small>Applies to all paired devices. Shortening this period removes older chats from your PC.</small>
+    <details><summary>Quick questions</summary><p>Tap a shortcut to send it immediately. Leave a field empty to hide it.</p><div id="presets"></div></details>
+    <p id="prefError" role="alert"></p>
+    <button id="install" class="plain" hidden>Install YTCT</button>
+    <button id="logout" class="plain">Unpair this device</button>
+  </dialog>
+  <dialog id="source" aria-labelledby="sourceTitle" closedby="any">
+    <header><h1 id="sourceTitle">Source comment</h1><form method="dialog"><button class="icon" aria-label="Close comment"><svg><use href="#x"/></svg></button></form></header>
+    <div id="comment"></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle">
+    <h1 id="confirmTitle">Delete conversation?</h1>
+    <p id="confirmText"></p>
+    <form method="dialog"><button value="cancel" autofocus>Cancel</button><button value="yes" id="confirmAction" class="danger">Delete</button></form>
+  </dialog>
+</body>
+</html>

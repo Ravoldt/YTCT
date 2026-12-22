@@ -164,7 +164,7 @@ export async function readChatStream(response, update, signal) {
 }
 
 export async function askOllama(session, history, question, settings, onChange, signal, {
-  model = '', thinking = 'default', idleUnloadSeconds = 120,
+  model = '', thinking = 'default', idleUnloadSeconds = 120, relay = relayPanelChat,
 } = {}) {
   if (!model) throw new Error('Select an Ollama model in Settings → LLM.');
   let budgetScale = 1;
@@ -196,7 +196,7 @@ export async function askOllama(session, history, question, settings, onChange, 
         shift: false,
         ...(retryWithoutThinking ? { think: false } : think !== undefined ? { think } : {}),
         options: { num_ctx: session.contextWindow, num_predict: -1 },
-      }, requestSignal);
+      }, requestSignal, relay);
       result = await readChatStream(response, (update) => {
         if (!firstTokenAt && (update.content || update.thinking)) firstTokenAt = performance.now();
         if (!firstContentAt && update.content) firstContentAt = performance.now();

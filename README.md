@@ -2,6 +2,8 @@
 
 A browser side panel for reading, searching, exporting, and asking questions about YouTube comments on videos and community posts.
 
+**New in 4.7.0** — [YTCT Remote for Android](mobile/README.md) is an optional, self-hosted companion. Share a video to the installed web app, ask a question using a selected desktop profile and tap citations to see the original comments. The regular extension works without the companion.
+
 ## Disclaimer & Terms Notice
 
 This project is an unofficial tool and is not affiliated with, endorsed by, or sponsored by YouTube or Google. It is shared as-is on GitHub for personal/experimental use at your own risk.

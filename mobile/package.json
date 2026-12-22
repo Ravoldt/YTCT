@@ -1,0 +1,18 @@
+{
+  "name": "ytct-mobile",
+  "version": "4.7.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node start.mjs",
+    "test": "node --test ../tests/mobile.test.mjs"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "web-push": "4.0.0",
+    "ws": "8.23.4"
+  }
+}

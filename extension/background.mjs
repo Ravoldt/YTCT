@@ -17,6 +17,7 @@ import {
 } from './llm-worker.mjs';
 import { lookupPricingInWorker, PRICING_TTL_MS } from './pricing.mjs';
 import { DEFAULT_TELEMETRY_PINS } from './telemetry.mjs';
+import { createMobileWorker } from './mobile-worker.mjs';
 
 const { settingsDefaults, sourceKey, isMediaSource } = YTCT;
 const hour = 3600000;
@@ -868,6 +869,8 @@ async function handleHandoff(message, tabId) {
       stem: YTCT.sanitizeName(String(stem || ''), 180), snapshotMeta,
       totalComments: meta.totalComments, chunkCount: meta.totalChunks,
     });
+    // A remote question must never overwrite a manually saved desktop collection.
+    if (mobile.owns(tabId, key)) settings.cacheEnabled = false;
     const result = await registerExport(handoff.generation, key, tabId, pageId, cache, prune(index, settings, visits), {
       fromPanel: false,
       refresh: false,
@@ -1061,6 +1064,7 @@ async function reconcileModel({ acquire, markIdle, release, tabId, checkIdle = f
     lease.key ||= localModelKey(lease.provider, lease.endpoint || '', lease.model);
   }
   const live = new Set((await chrome.runtime.getContexts({})).map((context) => context.documentId));
+  if (mobile.lease) live.add(mobile.lease);
   for (const [document, lease] of Object.entries(state.leases)) {
     const idleSec = Math.floor(Number(lease.idleUnloadSeconds) || 0);
     const expired = checkIdle && !lease.busy && idleSec > 0
@@ -1194,7 +1198,9 @@ async function handle(message, sender) {
         if (!current || current.enabled !== allowed || (allowed && current.path !== targetPath)) {
           await chrome.sidePanel.setOptions({ tabId, ...(allowed ? { path: targetPath } : {}), enabled: allowed });
         }
-        return await setVisit(tabId, key, message.pageId);
+        const binding = await setVisit(tabId, key, message.pageId);
+        if (mobile.owns(tabId, key)) return { ...binding, mobile: true, autoCollect: false, linkTheater: false };
+        return binding;
       });
     }
     case 'cache-check':
@@ -1583,6 +1589,7 @@ chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create('maintenance', { periodInMinutes: 30 });
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'mobile-reconnect') { mobile.start(); return; }
   if (alarm.name === 'local-model-idle') {
     modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
     return;
@@ -1591,3 +1598,19 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   cacheTask(maintainStorage).catch(() => {});
   modelTask(() => reconcileModel({ checkIdle: true })).catch(() => {});
 });
+
+const mobile = createMobileWorker({
+  async acquire(document, profile) {
+    const { provider, endpoint, model, id: profileId, idleUnloadSeconds } = profile;
+    await modelTask(() => reconcileModel({ acquire: {
+      document, provider, endpoint, profileId, idleUnloadSeconds,
+      key: localModelKey(provider, endpoint, model),
+      model: provider === 'ollama' ? modelName(model) : model,
+    } }));
+  },
+  release: document => modelTask(() => reconcileModel({ release: document })),
+});
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && (changes.mobileAccess || changes.llmConfig)) mobile.start();
+});
+mobile.start();

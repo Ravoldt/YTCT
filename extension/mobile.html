@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mobile access · YTCT</title>
+  <link rel="stylesheet" href="mobile.css">
+  <script type="module" src="mobile-setup.mjs"></script>
+</head>
+<body>
+<main>
+  <header><h1>Mobile access</h1><span id="status" role="status">Off</span></header>
+  <p>Pair YTCT with the helper on this PC. Keep this browser running to answer questions from your phone. You can close the panel and this page.</p>
+  <p><a href="http://127.0.0.1:47821/" target="_blank" rel="noopener noreferrer">Open pairing codes and phone QR</a></p>
+  <form id="access">
+    <label id="pair">PC extension code <input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" placeholder="8 digits"></label>
+    <fieldset>
+      <legend>Profiles available on your phone</legend>
+      <div id="profiles"></div>
+    </fieldset>
+    <p>Paired phones can open muted YouTube tabs in this browser and send questions, previous mobile turns, video details, comments and optional captions to checked profiles. Normal provider charges and profile tool settings apply. The helper saves mobile answers and cited comments separately. API keys stay in YTCT.</p>
+    <p id="error" role="alert"></p>
+    <footer><button type="submit" id="save">Connect</button><button id="disconnect" type="button" hidden>Disconnect</button></footer>
+  </form>
+</main>
+</body>
+</html>

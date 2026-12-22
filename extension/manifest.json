@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Comment Toolkit",
-  "version": "4.6.12",
+  "version": "4.7.0",
   "description": "Read, search, export, and ask local or cloud LLMs about YouTube comments in the browser side panel.",
   "minimum_chrome_version": "142",
   "incognito": "not_allowed",
@@ -34,6 +34,10 @@
   },
   "side_panel": {
     "default_path": "sidepanel.html"
+  },
+  "options_ui": {
+    "page": "mobile.html",
+    "open_in_tab": true
   },
   "action": {
     "default_title": "YouTube Comment Toolkit"

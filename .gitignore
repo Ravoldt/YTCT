@@ -77,4 +77,7 @@ out/
 /tests/*
 !/tests/extension.test.mjs
 !/tests/reliability.test.mjs
+!/tests/mobile.test.mjs
+!/tests/mobile-browser.py
+/mobile/data/
 

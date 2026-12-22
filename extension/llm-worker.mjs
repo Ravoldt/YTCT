@@ -1702,6 +1702,47 @@ export async function performLlmChat({ profile, key, messages, thinking, allowWe
   }
 }
 
+// Both trusted entry points resolve credentials here, after checking the saved destination.
+async function beginProviderChat(message, send, connected) {
+  const { profile, key } = await chatProfile(message.profileId, message.destination);
+  if (profile.provider === 'ollama') throw new Error('Ollama uses the local model connection, not the remote API.');
+  if (!Array.isArray(message.messages) || !message.messages.length || message.messages.length > 200
+    || message.messages.some((item) => !['system', 'user', 'assistant'].includes(item?.role) || typeof item.content !== 'string')
+    || new Blob([JSON.stringify(message.messages)]).size > 4 * 1024 * 1024) {
+    throw new Error('The prompt is invalid or exceeds the size limit.');
+  }
+  if (providerKeyRequired(profile) && !key) {
+    throw new Error('Add an API key for ' + profile.label + ' in Settings → LLM.');
+  }
+  await ensureHostAccess(profile);
+  if (!connected()) return;
+  return relayOffscreen('provider-chat', {
+    profile, key, messages: message.messages, thinking: message.thinking,
+    allowWebSearch: profile.allowWebSearch === true,
+    maxOutputTokens: Number(message.maxOutputTokens) || profile.maxOutputTokens || 0,
+    contextWindow: Number(message.contextWindow) || 0,
+  }, send);
+}
+
+export async function streamBackgroundChat(message, signal, onUpdate) {
+  signal.throwIfAborted();
+  const result = Promise.withResolvers();
+  const cancel = await beginProviderChat(message, event => {
+    if (event.type === 'update') onUpdate(event);
+    if (event.type === 'done') result.resolve(event);
+    if (event.type === 'error') result.reject(new Error(event.error));
+  }, () => !signal.aborted);
+  const abort = () => result.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    return await result.promise;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    cancel?.();
+  }
+}
+
 export function connectLlmChat(port) {
   let started = false;
   let connected = true;
@@ -1719,27 +1760,8 @@ export function connectLlmChat(port) {
     if (started || message?.type !== 'start') return;
     started = true;
     (async () => {
-      const { profile, key } = await chatProfile(message.profileId, message.destination);
-      if (profile.provider === 'ollama') throw new Error('Ollama uses the local model connection, not the remote API.');
-      if (!Array.isArray(message.messages) || !message.messages.length || message.messages.length > 200
-        || message.messages.some((item) => !['system', 'user', 'assistant'].includes(item?.role) || typeof item.content !== 'string')
-        || new Blob([JSON.stringify(message.messages)]).size > 4 * 1024 * 1024) {
-        throw new Error('The prompt is invalid or exceeds the size limit.');
-      }
-      if (providerKeyRequired(profile) && !key) {
-        throw new Error('Add an API key for ' + profile.label + ' in Settings → LLM.');
-      }
-      await ensureHostAccess(profile);
-      if (!connected) return;
-      cancel = relayOffscreen('provider-chat', {
-        profile,
-        key,
-        messages: message.messages,
-        thinking: message.thinking,
-        allowWebSearch: profile.allowWebSearch === true,
-        maxOutputTokens: Number(message.maxOutputTokens) || profile.maxOutputTokens || 0,
-        contextWindow: Number(message.contextWindow) || 0,
-      }, send);
+      cancel = await beginProviderChat(message, send, () => connected);
+      if (!connected) cancel?.();
     })().catch((error) => {
       send({ type: 'error', error: error.message || String(error), code: error.code });
     });

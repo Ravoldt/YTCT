@@ -126,7 +126,7 @@ function streamRemote(payload, signal, onUpdate) {
   });
 }
 
-export async function askRemote(session, history, question, settings, profile, onChange, signal) {
+export async function askRemote(session, history, question, settings, profile, onChange, signal, transport = streamRemote) {
   let effectiveContext = Math.max(1024, Math.floor(Number(session.contextWindow) || 32768));
   let budgetScale = 1;
   let contextRetries = 0;
@@ -142,7 +142,7 @@ export async function askRemote(session, history, question, settings, profile, o
     let visible = false;
     let result;
     try {
-      result = await streamRemote({
+      result = await transport({
         profileId: profile.id,
         destination: profileDestination(profile),
         messages,

@@ -435,6 +435,14 @@
       if (source === current) {
         current.mounted = true;
         current.autoCollect = binding?.autoCollect === true;
+        current.mobile = binding?.mobile === true;
+        if (current.mobile) {
+          // Only pause the dedicated temporary tab. Never change YouTube's volume setting.
+          document.querySelector('video')?.pause();
+          document.addEventListener('play', event => {
+            if (source === current && document.hidden && event.target instanceof HTMLMediaElement) event.target.pause();
+          }, true);
+        }
         linkTheater = binding?.linkTheater === true;
         excludeLiveTheater = binding?.excludeLiveTheater === true;
         if (binding?.commentSizeLimitMB) commentSizeLimitMB = normalizeCommentSizeLimitMB(binding.commentSizeLimitMB);
@@ -581,6 +589,7 @@
       }
       if (source !== current) return null;
       current.hasStoredExport = true;
+      if (current.mobile) current.mobileStorageKey = fin.storageKey;
       current.storedExportedAt = meta.exportedAt || '';
       current.storedComplete = meta.collection?.status === 'complete' && !meta.collection?.limitReached;
       sendAll({
@@ -1498,6 +1507,27 @@
       openPanelFromTheaterGesture(false);
     }
   }, true);
+
+  // A separate, narrowly scoped channel. A mobile job never counts as an open panel.
+  chrome.runtime.onMessage?.addListener((message, sender, reply) => {
+    if (message?.type !== 'ytct-mobile-tab' || sender.id !== chrome.runtime.id || sender.tab) return false;
+    const current = source;
+    if (!current?.mobile || current.key !== message.key || sourceKey(location.href) !== current.key) return false;
+    async function handleMobile() {
+      if (message.action === 'status') return { ...stateForPanel(), ready: document.readyState !== 'loading' };
+      if (message.pageId !== current.pageId) throw new Error('The video changed.');
+      if (message.action === 'transcript') return page('transcript', current);
+      if (message.action !== 'collect') throw new Error('Unknown mobile action.');
+      await collect(current);
+      if (current !== source) throw new Error('The video changed.');
+      return { storageKey: current.mobileStorageKey, empty: current.emptyCollected, reason: current.progress.reason };
+    }
+    (async () => {
+      try { reply({ value: await handleMobile() }); }
+      catch (error) { reply({ error: error.message }); }
+    })();
+    return true;
+  });
 
   chrome.runtime.onConnect.addListener((port) => {
     const extensionOrigin = chrome.runtime.getURL('').slice(0, -1);
